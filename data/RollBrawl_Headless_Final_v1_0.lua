@@ -1,6 +1,6 @@
 --[[
     ROLL BRAWL / ANIME PIXEL LEGENDS - HEADLESS FARM
-    Version: 1.0 FINAL
+    Version: 1.1 FINAL
 
     DESIGN
       * Single execution; auto-starts.
@@ -13,6 +13,8 @@
       * Best-effort duplicate/star upgrades for the active top team using the exact
         client-observed Level("dupe", heroKey) request.
       * Immediate Discord webhook alert when a 6-star-or-higher hero is obtained.
+      * Summon watchdog detects delayed RemoteFunction replies and checks inventory effects.
+      * A timed-out request is never blindly resent; retry requires stable evidence of no purchase.
 
     SAFETY / LIMITS
       * No admin, grant, unlock, paid-gamepass bypass, teleport, or character movement calls.
@@ -23,7 +25,7 @@
       * Webhook URL is a private credential. Do not publish this script with the URL inside.
 ]]
 
-local VERSION = "1.0"
+local VERSION = "1.1"
 local GEN = (type(getgenv) == "function" and getgenv()) or _G
 
 -- Stop a previous copy before replacing the public controller.
@@ -62,6 +64,11 @@ local CONFIG = {
         RetryAfterSuccess = 7,
         RetryAfterFailure = 35,
         RetryWhenShort = 20,
+        RequestTimeout = 60,
+        AmbiguousGrace = 180,
+        WatchdogPoll = 10,
+        StableNoEffectSamples = 3,
+        StableEffectSamples = 2,
     },
 
     Rewards = {
@@ -91,7 +98,9 @@ local CONFIG = {
 
     Notify = {
         Enabled = true,
-        WebhookURL = "https://discord.com/api/webhooks/1581495781129715872/Kf9x7Lr-yi76kdnWdQCWx5ehsukmp6bUJWNiwBhk64Oc3ffhl_SzoBHqycv7A772zDEx",
+        -- The previous webhook token was exposed in a public repository. Create a new
+        -- Discord webhook and place its URL here privately before enabling notifications.
+        WebhookURL = "https://discord.com/api/webhooks/1581549831204118650/5MtZoZgbj0bj0NRmNueichQlXSQRF2hrdWGf11NsV_11lbEHuT9aDa8ebmyOgu--E3gm",
     },
 }
 
@@ -130,6 +139,7 @@ local state = {
 local MODULES = {}
 local REMOTES = {}
 local WORKERS = {}
+local ORPHANED_SUMMONS = {}
 local NEXT_CODE = 1
 local CODE_ATTEMPTED = {}
 local runToken = 0
@@ -508,16 +518,28 @@ local function requestFunction()
     return type(requestFn) == "function" and requestFn or nil
 end
 
+local function currentWebhookUrl()
+    local privateUrl = GEN and GEN.RollBrawlWebhook
+    if type(privateUrl) == "string" and string.find(privateUrl, "https://discord.com/api/webhooks/", 1, true) == 1 then
+        return privateUrl
+    end
+    return CONFIG.Notify.WebhookURL
+end
+
 local function postWebhook(content)
-    if not CONFIG.Notify.Enabled or CONFIG.Notify.WebhookURL == "" then
-        state.LastWebhook = "disabled"
+    local webhookUrl = currentWebhookUrl()
+    if not CONFIG.Notify.Enabled
+        or type(webhookUrl) ~= "string"
+        or webhookUrl == ""
+        or string.find(webhookUrl, "REPLACE_WITH_", 1, true) then
+        state.LastWebhook = "not_configured"
         return false
     end
     local body = HttpService:JSONEncode({content = content})
     local requestFn = requestFunction()
     if requestFn then
         local ok, response = pcall(requestFn, {
-            Url = CONFIG.Notify.WebhookURL,
+            Url = webhookUrl,
             Method = "POST",
             Headers = { ["Content-Type"] = "application/json" },
             Body = body,
@@ -537,7 +559,7 @@ local function postWebhook(content)
 
     -- Fallback for environments that allow Roblox HttpService HTTP requests.
     local ok = pcall(function()
-        HttpService:PostAsync(CONFIG.Notify.WebhookURL, body, Enum.HttpContentType.ApplicationJson)
+        HttpService:PostAsync(webhookUrl, body, Enum.HttpContentType.ApplicationJson)
     end)
     state.LastWebhook = ok and "sent" or "http_unavailable"
     return ok
@@ -597,18 +619,105 @@ local function highStarsFromResults(results, data)
     return found
 end
 
+-- Stable fingerprint of hero ownership/duplicate/evolution state. Hero levels and
+-- XP are deliberately excluded because normal farming changes them independently.
+local function fingerprintValue(value, depth)
+    local valueType = type(value)
+    if valueType ~= "table" then
+        return valueType .. ":" .. tostring(value)
+    end
+    if (depth or 0) >= 2 then return "table" end
+
+    local keys = {}
+    for key in pairs(value) do keys[#keys + 1] = key end
+    table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+
+    local parts = {}
+    for _, key in ipairs(keys) do
+        parts[#parts + 1] = tostring(key) .. "=" .. fingerprintValue(value[key], (depth or 0) + 1)
+    end
+    return "{" .. table.concat(parts, ",") .. "}"
+end
+
+local function summonInventoryFingerprint(data)
+    local keys = {}
+    for key in pairs(MODULES.Defs.Chars or {}) do
+        if type(key) == "string" then keys[#keys + 1] = key end
+    end
+    table.sort(keys)
+
+    local parts = {}
+    for _, key in ipairs(keys) do
+        local owned = type(data.owned) == "table" and data.owned[key] or nil
+        local dupes = type(data.dupes) == "table" and data.dupes[key] or nil
+        local evo = type(data.evo) == "table" and data.evo[key] or nil
+        if owned ~= nil or dupes ~= nil or evo ~= nil then
+            parts[#parts + 1] = key
+                .. "|o=" .. fingerprintValue(owned, 0)
+                .. "|d=" .. fingerprintValue(dupes, 0)
+                .. "|e=" .. fingerprintValue(evo, 0)
+        end
+    end
+    return table.concat(parts, ";")
+end
+
+local function detachSummonWorker(worker, reason, retryDelay)
+    if not worker then return end
+    worker.Detached = true
+    worker.DetachReason = reason
+    ORPHANED_SUMMONS[#ORPHANED_SUMMONS + 1] = worker
+    if WORKERS.Summon == worker then WORKERS.Summon = nil end
+    state.LastSummon = reason
+    lastSummonAt = clockNow() + (retryDelay or CONFIG.Summon.RetryAfterFailure)
+end
+
+local function processOrphanedSummons(data)
+    for index = #ORPHANED_SUMMONS, 1, -1 do
+        local worker = ORPHANED_SUMMONS[index]
+        if worker.Done then
+            local response = worker.Result
+            if worker.Ok and type(response) == "table" and response.ok == true then
+                local results = type(response.results) == "table" and response.results or {}
+                local currentData = getData() or data
+                local found = highStarsFromResults(results, currentData)
+                if #found > 0 then
+                    notifyHighStars(found, "Delayed Standard summon response")
+                end
+                state.LastSummon = "delayed response later confirmed " .. tostring(#results) .. " result(s)"
+            end
+            table.remove(ORPHANED_SUMMONS, index)
+        end
+    end
+end
+
 -- ============================================================
 -- SUMMONS: STANDARD BANNER ONLY
 -- ============================================================
 
-local function startSummon(count, isFree, featured, tierId, cost)
+local function startSummon(count, isFree, featured, tierId, cost, data)
     local paidFlag = isFree and "free" or nil
-    local meta = {Count = count, IsFree = isFree, Cost = cost or 0}
-    launchWorker("Summon", function()
+    local startedAt = clockNow()
+    local meta = {
+        Count = count,
+        IsFree = isFree,
+        Cost = cost or 0,
+        GemsBefore = tonumber(data and data.gems),
+        InventoryBefore = summonInventoryFingerprint(data or {}),
+        StartedAt = startedAt,
+        LastWatchAt = startedAt,
+        LastObservedSignature = summonInventoryFingerprint(data or {}),
+        LastObservedGems = tonumber(data and data.gems),
+        StableNoEffectObservations = 0,
+        StableEffectObservations = 0,
+        TimedOut = false,
+    }
+    local started = launchWorker("Summon", function()
         return REMOTES.Roll:InvokeServer(count, nil, paidFlag, featured, isFree and nil or tierId)
     end, meta)
-    lastSummonAt = clockNow() + (isFree and 12 or CONFIG.Summon.RetryAfterSuccess)
+    if not started then return end
+    lastSummonAt = startedAt + (isFree and 12 or CONFIG.Summon.RetryAfterSuccess)
     state.LastAction = isFree and "Daily free Standard summon requested" or "Standard summon requested"
+    state.LastSummon = "request in flight"
 end
 
 local function runSummon(data)
@@ -629,7 +738,7 @@ local function runSummon(data)
         if nowOk then
             local freeOk, freeLeft = pcall(defs.FreeLeft, data, serverNow)
             if freeOk and type(freeLeft) == "number" and freeLeft <= 0 then
-                startSummon(10, true, featured, nil, 0)
+                startSummon(10, true, featured, nil, 0, data)
                 return
             end
         end
@@ -668,10 +777,76 @@ local function runSummon(data)
         local ok, cost = pcall(defs.SummonCost, data, 1, nil, tier)
         selectedCost = ok and tonumber(cost) or selectedCost
     end
-    startSummon(selectedCount, false, featured, tierId, selectedCost)
+    startSummon(selectedCount, false, featured, tierId, selectedCost, data)
 end
 
 local function processSummonWorker(data)
+    local active = WORKERS.Summon
+    if active and not active.Done then
+        local meta = active.Meta or {}
+        local age = clockNow() - (meta.StartedAt or active.StartedAt or clockNow())
+
+        if age >= CONFIG.Summon.RequestTimeout then
+            if not meta.TimedOut then
+                meta.TimedOut = true
+                state.LastSummon = "slow server response; checking hero inventory before retry"
+            end
+
+            if clockNow() - (meta.LastWatchAt or 0) >= CONFIG.Summon.WatchdogPoll then
+                meta.LastWatchAt = clockNow()
+                local currentSignature = summonInventoryFingerprint(data)
+                local currentGems = tonumber(data.gems)
+
+                if currentSignature ~= meta.InventoryBefore then
+                    if currentSignature == meta.LastObservedSignature then
+                        meta.StableEffectObservations = (meta.StableEffectObservations or 0) + 1
+                    else
+                        meta.StableEffectObservations = 1
+                    end
+                    meta.StableNoEffectObservations = 0
+                else
+                    meta.StableEffectObservations = 0
+                    local noObservedDebit = currentGems ~= nil
+                        and meta.GemsBefore ~= nil
+                        and (meta.GemsBefore - currentGems) <= 0
+                    if noObservedDebit and currentGems == meta.LastObservedGems then
+                        meta.StableNoEffectObservations = (meta.StableNoEffectObservations or 0) + 1
+                    else
+                        meta.StableNoEffectObservations = 0
+                    end
+                end
+
+                meta.LastObservedSignature = currentSignature
+                meta.LastObservedGems = currentGems
+
+                if (meta.StableEffectObservations or 0) >= CONFIG.Summon.StableEffectSamples then
+                    -- Hero inventory changed while the request was pending. That is
+                    -- stronger evidence of a completed pull than the noisy gem delta.
+                    detachSummonWorker(
+                        active,
+                        "pull effect observed in inventory; releasing delayed response and continuing",
+                        CONFIG.Summon.RetryAfterSuccess
+                    )
+                    return
+                end
+
+                if age >= CONFIG.Summon.AmbiguousGrace
+                    and (meta.StableNoEffectObservations or 0) >= CONFIG.Summon.StableNoEffectSamples then
+                    -- No inventory mutation and no debit across stable observations:
+                    -- allow a retry after quarantine. A late response is retained
+                    -- separately so a high-star result can still trigger its alert.
+                    detachSummonWorker(
+                        active,
+                        "no purchase effect observed after quarantine; retrying one request",
+                        CONFIG.Summon.RetryAfterFailure
+                    )
+                    return
+                end
+            end
+        end
+        return
+    end
+
     local worker = completedWorker("Summon")
     if not worker then return end
     local response = worker.Result
@@ -813,7 +988,7 @@ end
 -- ============================================================
 
 local function runStarUpgrade(data, targetTeam)
-    if not CONFIG.StarUpgrade.Enabled or WORKERS.Upgrade or clockNow() < lastUpgradeAt then return end
+    if not CONFIG.StarUpgrade.Enabled or WORKERS.Upgrade or WORKERS.Summon or clockNow() < lastUpgradeAt then return end
     if type(targetTeam) ~= "table" then return end
 
     local dupes = type(data.dupes) == "table" and data.dupes or {}
@@ -856,6 +1031,7 @@ end
 -- ============================================================
 
 local function processWorkers(data)
+    processOrphanedSummons(data)
     processSummonWorker(data)
     processClaimWorker()
     processCodeWorker()
@@ -944,9 +1120,14 @@ local function status()
         ConfirmedOwnedHeroes = data and #collectHeroKeys(data) or state.ConfirmedOwnedHeroes,
         LastAction = state.LastAction,
         LastSummon = state.LastSummon,
+        SummonRequestState = WORKERS.Summon and (WORKERS.Summon.Done and "response_ready" or "request_pending") or "idle",
+        DelayedSummonResponses = #ORPHANED_SUMMONS,
         LastClaim = state.LastClaim,
         LastCode = state.LastCode,
         LastWebhook = state.LastWebhook,
+        WebhookConfigured = type(currentWebhookUrl()) == "string"
+            and currentWebhookUrl() ~= ""
+            and not string.find(currentWebhookUrl(), "REPLACE_WITH_", 1, true),
         LastError = state.LastError,
         AutoSellHeroes = "Unavailable: the discovered AutoSell client feature is gear-only; no hero-sell request is sent.",
         XpScrolls = "Disabled: exact scroll arguments are not present in the supplied callsite evidence.",
@@ -961,7 +1142,7 @@ GEN.RollBrawlHeadless = {
     Version = VERSION,
 }
 
-print("[RB-FARM] Headless farm v" .. VERSION .. " loaded; auto-start enabled. Mode=INFINITE_ONLY; no movement; webhook alerts for 6★+ fighters.")
+print("[RB-FARM] Headless farm v" .. VERSION .. " loaded; auto-start enabled. Mode=INFINITE_ONLY; summon watchdog active; no movement.")
 if CONFIG.AutoStart then
     task.defer(start)
 end
