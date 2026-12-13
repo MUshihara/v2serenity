@@ -1,6 +1,6 @@
 --[[
     ROLL BRAWL / ANIME PIXEL LEGENDS - HEADLESS FARM
-    Version: 1.1 FINAL
+    Version: 1.2 FINAL - AGGRESSIVE SUMMON RECOVERY
 
     DESIGN
       * Single execution; auto-starts.
@@ -13,8 +13,9 @@
       * Best-effort duplicate/star upgrades for the active top team using the exact
         client-observed Level("dupe", heroKey) request.
       * Immediate Discord webhook alert when a 6-star-or-higher hero is obtained.
-      * Summon watchdog detects delayed RemoteFunction replies and checks inventory effects.
-      * A timed-out request is never blindly resent; retry requires stable evidence of no purchase.
+      * Aggressive summon watchdog: retries an unresolved pull after 30 seconds.
+      * A late response is retained for high-star notifications; overlapping server completion
+        is possible by design because the user prioritizes continuous gem spending over waiting.
 
     SAFETY / LIMITS
       * No admin, grant, unlock, paid-gamepass bypass, teleport, or character movement calls.
@@ -25,7 +26,7 @@
       * Webhook URL is a private credential. Do not publish this script with the URL inside.
 ]]
 
-local VERSION = "1.1"
+local VERSION = "1.2"
 local GEN = (type(getgenv) == "function" and getgenv()) or _G
 
 -- Stop a previous copy before replacing the public controller.
@@ -61,14 +62,14 @@ local CONFIG = {
         SpendAllNormalGems = true,
         UseDailyFreePull = true,
         PullSizes = {50, 10, 1},
-        RetryAfterSuccess = 7,
-        RetryAfterFailure = 35,
-        RetryWhenShort = 20,
-        RequestTimeout = 60,
-        AmbiguousGrace = 180,
-        WatchdogPoll = 10,
-        StableNoEffectSamples = 3,
-        StableEffectSamples = 2,
+        RetryAfterSuccess = 4,
+        RetryAfterFailure = 8,
+        RetryAfterAmbiguous = 5,
+        RetryWhenShort = 5,
+        RequestTimeout = 20,
+        AmbiguousGrace = 30,
+        WatchdogPoll = 5,
+        StableEffectSamples = 1,
     },
 
     Rewards = {
@@ -789,56 +790,34 @@ local function processSummonWorker(data)
         if age >= CONFIG.Summon.RequestTimeout then
             if not meta.TimedOut then
                 meta.TimedOut = true
-                state.LastSummon = "slow server response; checking hero inventory before retry"
+                state.LastSummon = "slow summon response; aggressive recovery timer active"
             end
 
             if clockNow() - (meta.LastWatchAt or 0) >= CONFIG.Summon.WatchdogPoll then
                 meta.LastWatchAt = clockNow()
                 local currentSignature = summonInventoryFingerprint(data)
-                local currentGems = tonumber(data.gems)
 
+                -- Any fighter ownership/duplicate/evolution change is evidence that
+                -- the server-side pull likely completed even if InvokeServer is delayed.
                 if currentSignature ~= meta.InventoryBefore then
-                    if currentSignature == meta.LastObservedSignature then
-                        meta.StableEffectObservations = (meta.StableEffectObservations or 0) + 1
-                    else
-                        meta.StableEffectObservations = 1
-                    end
-                    meta.StableNoEffectObservations = 0
-                else
-                    meta.StableEffectObservations = 0
-                    local noObservedDebit = currentGems ~= nil
-                        and meta.GemsBefore ~= nil
-                        and (meta.GemsBefore - currentGems) <= 0
-                    if noObservedDebit and currentGems == meta.LastObservedGems then
-                        meta.StableNoEffectObservations = (meta.StableNoEffectObservations or 0) + 1
-                    else
-                        meta.StableNoEffectObservations = 0
-                    end
-                end
-
-                meta.LastObservedSignature = currentSignature
-                meta.LastObservedGems = currentGems
-
-                if (meta.StableEffectObservations or 0) >= CONFIG.Summon.StableEffectSamples then
-                    -- Hero inventory changed while the request was pending. That is
-                    -- stronger evidence of a completed pull than the noisy gem delta.
                     detachSummonWorker(
                         active,
-                        "pull effect observed in inventory; releasing delayed response and continuing",
+                        "summon effect observed; releasing delayed response and continuing",
                         CONFIG.Summon.RetryAfterSuccess
                     )
                     return
                 end
 
-                if age >= CONFIG.Summon.AmbiguousGrace
-                    and (meta.StableNoEffectObservations or 0) >= CONFIG.Summon.StableNoEffectSamples then
-                    -- No inventory mutation and no debit across stable observations:
-                    -- allow a retry after quarantine. A late response is retained
-                    -- separately so a high-star result can still trigger its alert.
+                -- User explicitly prefers continuous spending to a long quarantine.
+                -- The original InvokeServer may still finish after this point. Its worker
+                -- is retained as an orphan so a late 6★+ result can still notify Discord.
+                -- Retrying here can overlap the original server request and may spend gems
+                -- more than once; that tradeoff is intentional in this aggressive mode.
+                if age >= CONFIG.Summon.AmbiguousGrace then
                     detachSummonWorker(
                         active,
-                        "no purchase effect observed after quarantine; retrying one request",
-                        CONFIG.Summon.RetryAfterFailure
+                        "unresolved summon released after 30 seconds; retrying aggressively; previous request may still complete",
+                        CONFIG.Summon.RetryAfterAmbiguous
                     )
                     return
                 end
