@@ -1,6 +1,6 @@
 --[[
     ROLL BRAWL / ANIME PIXEL LEGENDS - HEADLESS FARM
-    Version: 1.2 FINAL - AGGRESSIVE SUMMON RECOVERY
+    Version: 1.4 FINAL - INDEPENDENT FEATURE LOADING
 
     DESIGN
       * Single execution; auto-starts.
@@ -13,9 +13,11 @@
       * Best-effort duplicate/star upgrades for the active top team using the exact
         client-observed Level("dupe", heroKey) request.
       * Immediate Discord webhook alert when a 6-star-or-higher hero is obtained.
-      * Aggressive summon watchdog: retries an unresolved pull after 30 seconds.
-      * A late response is retained for high-star notifications; overlapping server completion
-        is possible by design because the user prioritizes continuous gem spending over waiting.
+      * Largest-affordable Standard pulls: 50 first, then 10, then 1.
+      * UI + Defs + Roll are the only synchronous summon-core requirements.
+      * Optional modules load independently in background tasks and never gate summons.
+      * Aggressive summon watchdog: releases a request after a short grace period; an old
+        server request may still complete after retry, which can cause duplicate spending.
 
     SAFETY / LIMITS
       * No admin, grant, unlock, paid-gamepass bypass, teleport, or character movement calls.
@@ -26,7 +28,7 @@
       * Webhook URL is a private credential. Do not publish this script with the URL inside.
 ]]
 
-local VERSION = "1.2"
+local VERSION = "1.4"
 local GEN = (type(getgenv) == "function" and getgenv()) or _G
 
 -- Stop a previous copy before replacing the public controller.
@@ -62,14 +64,15 @@ local CONFIG = {
         SpendAllNormalGems = true,
         UseDailyFreePull = true,
         PullSizes = {50, 10, 1},
-        RetryAfterSuccess = 4,
-        RetryAfterFailure = 8,
-        RetryAfterAmbiguous = 5,
-        RetryWhenShort = 5,
-        RequestTimeout = 20,
-        AmbiguousGrace = 30,
-        WatchdogPoll = 5,
+        RetryAfterSuccess = 3,
+        RetryAfterFailure = 5,
+        RetryAfterAmbiguous = 2,
+        RetryWhenShort = 3,
+        RequestTimeout = 12,
+        AmbiguousGrace = 20,
+        WatchdogPoll = 3,
         StableEffectSamples = 1,
+        StandardGemCostPerPullFallback = 100,
     },
 
     Rewards = {
@@ -101,7 +104,7 @@ local CONFIG = {
         Enabled = true,
         -- The previous webhook token was exposed in a public repository. Create a new
         -- Discord webhook and place its URL here privately before enabling notifications.
-        WebhookURL = "https://discord.com/api/webhooks/1581549831204118650/5MtZoZgbj0bj0NRmNueichQlXSQRF2hrdWGf11NsV_11lbEHuT9aDa8ebmyOgu--E3gm",
+        WebhookURL = "https://discord.com/api/webhooks/1581555353114386484/oYTOXi3d6b4tBOAyH797QEXhSp2hurDowToJ5AqdLWuAOEQm0J-X96_G45PM3YU4RyE9",
     },
 }
 
@@ -130,6 +133,9 @@ local state = {
     LastError = nil,
     LastAction = "Starting",
     LastSummon = nil,
+    SummonDecision = "Waiting for player data",
+    SelectedPullSize = nil,
+    SelectedPullCost = nil,
     LastClaim = nil,
     LastCode = nil,
     LastWebhook = nil,
@@ -139,6 +145,9 @@ local state = {
 
 local MODULES = {}
 local REMOTES = {}
+local OPTIONAL_MODULE_STATE = {}
+local OPTIONAL_MODULE_RETRY_AT = {}
+local OPTIONAL_MODULE_DEFS = {}
 local WORKERS = {}
 local ORPHANED_SUMMONS = {}
 local NEXT_CODE = 1
@@ -195,68 +204,114 @@ local function findRemote(name, className)
     return remote
 end
 
-local function initialize()
-    if initialized then return true end
-    if not game:IsLoaded() then return false end
+local function loadOptionalModule(name, folder, moduleName)
+    local status = OPTIONAL_MODULE_STATE[name]
+    if status == "loading" or status == "loaded" then return end
+    if clockNow() < (OPTIONAL_MODULE_RETRY_AT[name] or 0) then return end
 
-    local client = getChild(ReplicatedStorage, "Client")
-    local shared = getChild(ReplicatedStorage, "Shared")
-    if not client or not shared then return false end
+    OPTIONAL_MODULE_STATE[name] = "loading"
+    task.spawn(function()
+        local module, err = requireModule(folder, moduleName or name)
+        if module then
+            MODULES[name] = module
+            OPTIONAL_MODULE_STATE[name] = "loaded"
+            OPTIONAL_MODULE_RETRY_AT[name] = nil
+        else
+            OPTIONAL_MODULE_STATE[name] = "unavailable: " .. safeText(err)
+            OPTIONAL_MODULE_RETRY_AT[name] = clockNow() + 20
+        end
+    end)
+end
 
-    local requiredModules = {
-        {"UI", client},
+local function startOptionalModules(client, shared)
+    OPTIONAL_MODULE_DEFS = {
         {"BannerUI", client},
         {"Clock", client},
         {"WorldUI", client},
-        {"Defs", shared},
         {"Meta", shared},
-    }
-    for _, item in ipairs(requiredModules) do
-        local module, err = requireModule(item[2], item[1])
-        if not module then
-            setError("Initialization: " .. safeText(err))
-            return false
-        end
-        MODULES[item[1]] = module
-    end
-
-    local optionalModules = {
         {"Menus", client},
         {"LevelUI", client},
         {"StoryUI", client},
         {"SharedStory", shared, "Story"},
     }
-    for _, item in ipairs(optionalModules) do
-        local module = requireModule(item[2], item[3] or item[1])
-        if module then MODULES[item[1]] = module end
-    end
 
-    local expected = {
-        {"Roll", "RemoteFunction"},
+    for _, item in ipairs(OPTIONAL_MODULE_DEFS) do
+        loadOptionalModule(item[1], item[2], item[3])
+    end
+end
+
+local function refreshOptionalModules()
+    for _, item in ipairs(OPTIONAL_MODULE_DEFS) do
+        local status = OPTIONAL_MODULE_STATE[item[1]]
+        if status ~= "loading" and status ~= "loaded" then
+            loadOptionalModule(item[1], item[2], item[3])
+        end
+    end
+end
+
+local function refreshOptionalRemotes()
+    local optionalRemotes = {
         {"SetTeam", "RemoteEvent"},
         {"Setting", "RemoteEvent"},
         {"Claim", "RemoteFunction"},
         {"Code", "RemoteFunction"},
         {"Level", "RemoteFunction"},
     }
-    for _, item in ipairs(expected) do
-        local remote = findRemote(item[1], item[2])
-        if not remote then
-            setError("Required remote unavailable: " .. item[1] .. " (" .. item[2] .. ")")
-            return false
+    for _, item in ipairs(optionalRemotes) do
+        if not REMOTES[item[1]] then
+            REMOTES[item[1]] = findRemote(item[1], item[2])
         end
-        REMOTES[item[1]] = remote
+    end
+end
+
+local function initialize()
+    if initialized then
+        refreshOptionalModules()
+        refreshOptionalRemotes()
+        return true
+    end
+    if not game:IsLoaded() then return false end
+
+    local client = getChild(ReplicatedStorage, "Client")
+    local shared = getChild(ReplicatedStorage, "Shared")
+    if not client or not shared then
+        setError("Initialization waiting: ReplicatedStorage.Client/Shared not ready")
+        return false
     end
 
+    -- Load only the minimum dependencies needed for Auto Summon. No optional
+    -- module is required on this path, so a slow reward/team module cannot delay pulls.
+    local ui, uiErr = requireModule(client, "UI")
+    if not ui then setError("Summon initialization: " .. safeText(uiErr)); return false end
+    MODULES.UI = ui
+
+    local defs, defsErr = requireModule(shared, "Defs")
+    if not defs then setError("Summon initialization: " .. safeText(defsErr)); return false end
+    MODULES.Defs = defs
+
+    local roll = findRemote("Roll", "RemoteFunction")
+    if not roll then
+        setError("Required summon remote unavailable: ReplicatedStorage.Remotes.Roll (RemoteFunction)")
+        return false
+    end
+    REMOTES.Roll = roll
+
+    -- Confirm data readiness before declaring the summon core initialized.
     local ok, data = pcall(function() return MODULES.UI.Data() end)
-    if not ok or type(data) ~= "table" then
-        setError("UI.Data() is not ready")
+    if not ok or type(data) ~= "table" or tonumber(data.gems) == nil then
+        setError("UI.Data() or Gems field is not ready; summon core will retry")
         return false
     end
 
     initialized = true
-    state.LastAction = "Initialized"
+    state.LastAction = "Summon core initialized"
+    state.SummonDecision = "Ready; selecting the largest affordable Standard pull"
     clearError()
+
+    -- Optional systems start independently after the core is ready. They may
+    -- finish in any order and are never a gate for the summon worker.
+    startOptionalModules(client, shared)
+    refreshOptionalRemotes()
     return true
 end
 
@@ -345,6 +400,7 @@ end
 
 local function collectHeroKeys(data)
     local set = {}
+    if not MODULES.Defs or type(MODULES.Defs.Chars) ~= "table" then return {} end
     local function addMap(map)
         if type(map) == "table" then
             for key in pairs(map) do
@@ -371,6 +427,7 @@ local function collectHeroKeys(data)
 end
 
 local function buildTopTeam(data)
+    if not MODULES.Meta or type(MODULES.Meta.FighterStats) ~= "function" then return nil, {} end
     local candidates = {}
     for _, key in ipairs(collectHeroKeys(data)) do
         local ok, stats = pcall(MODULES.Meta.FighterStats, data, key)
@@ -412,7 +469,7 @@ local function arraySignature(values)
 end
 
 local function runTeam(data)
-    if not CONFIG.Team.Enabled then return false end
+    if not CONFIG.Team.Enabled or not REMOTES.SetTeam or not MODULES.Meta or type(MODULES.Meta.FighterStats) ~= "function" then return false end
     local target, candidates = buildTopTeam(data)
     if not target then return false end
     state.TargetTeam = target
@@ -432,6 +489,7 @@ local function runTeam(data)
 end
 
 local function ensureBattleSettings(data)
+    if not REMOTES.Setting then return end
     local defs = MODULES.Defs
     if CONFIG.Battle.FreeSpeed and type(defs.MaxSpeed) == "function" then
         local ok, maxSpeed = pcall(defs.MaxSpeed, data)
@@ -462,7 +520,7 @@ local function infinitePaused()
 end
 
 local function ensureInfinite()
-    if not CONFIG.Farm.EnterInfinite then return end
+    if not CONFIG.Farm.EnterInfinite or not MODULES.WorldUI or not REMOTES.Setting then return end
     if clockNow() < lastFarmAt then return end
 
     if CONFIG.Farm.ResumeIfPaused and infinitePaused() then
@@ -667,6 +725,11 @@ local function detachSummonWorker(worker, reason, retryDelay)
     worker.Detached = true
     worker.DetachReason = reason
     ORPHANED_SUMMONS[#ORPHANED_SUMMONS + 1] = worker
+    -- Keep bounded metadata for very late results; a remote that never returns
+    -- must not cause an unbounded memory leak during multi-day farming.
+    while #ORPHANED_SUMMONS > 50 do
+        table.remove(ORPHANED_SUMMONS, 1)
+    end
     if WORKERS.Summon == worker then WORKERS.Summon = nil end
     state.LastSummon = reason
     lastSummonAt = clockNow() + (retryDelay or CONFIG.Summon.RetryAfterFailure)
@@ -716,68 +779,124 @@ local function startSummon(count, isFree, featured, tierId, cost, data)
         return REMOTES.Roll:InvokeServer(count, nil, paidFlag, featured, isFree and nil or tierId)
     end, meta)
     if not started then return end
-    lastSummonAt = startedAt + (isFree and 12 or CONFIG.Summon.RetryAfterSuccess)
+    lastSummonAt = startedAt + (isFree and CONFIG.Summon.RetryAfterSuccess or CONFIG.Summon.RetryAfterSuccess)
     state.LastAction = isFree and "Daily free Standard summon requested" or "Standard summon requested"
     state.LastSummon = "request in flight"
 end
 
-local function runSummon(data)
-    if not CONFIG.Summon.Enabled or WORKERS.Summon or clockNow() < lastSummonAt then return end
-    local gems = tonumber(data.gems)
-    if not gems then return end
+local function resolveStandardPullCost(data, count, tier)
+    local costFn = MODULES.Defs and MODULES.Defs.SummonCost
+    if type(costFn) == "function" then
+        local ok, value = pcall(costFn, data, count, nil, tier)
+        local cost = ok and tonumber(value) or nil
+        if cost and cost > 0 then
+            return cost, "Defs.SummonCost"
+        end
+    end
 
-    local banner = MODULES.BannerUI
+    -- The previous live run's client-calculated Standard prices were 100 Gems
+    -- per pull (50=5000, 10=1000, 1=100). Use this only as a fallback when
+    -- the helper is unavailable/invalid; the server remains authoritative.
+    local fallback = tonumber(CONFIG.Summon.StandardGemCostPerPullFallback) or 100
+    return count * fallback, "observed_standard_price_fallback"
+end
+
+local function runSummon(data)
+    if not CONFIG.Summon.Enabled then
+        state.SummonDecision = "Disabled"
+        return
+    end
+    if WORKERS.Summon then
+        state.SummonDecision = WORKERS.Summon.Done and "Processing completed summon response" or "Waiting for active summon request"
+        return
+    end
+    if clockNow() < lastSummonAt then
+        state.SummonDecision = "Cooldown: " .. string.format("%.1f", lastSummonAt - clockNow()) .. "s"
+        return
+    end
+
+    local gems = tonumber(data and data.gems)
+    if gems == nil then
+        state.SummonDecision = "Blocked: UI.Data().gems is missing or nonnumeric"
+        lastSummonAt = clockNow() + CONFIG.Summon.RetryWhenShort
+        return
+    end
+
+    local banner = MODULES.BannerUI or {}
     local defs = MODULES.Defs
     local featured = nil
     if type(banner.FeaturedNow) == "function" then
         local ok, value = pcall(banner.FeaturedNow)
-        if ok and type(value) == "string" and defs.Chars[value] then featured = value end
+        if ok and type(value) == "string" and type(defs.Chars) == "table" and defs.Chars[value] then
+            featured = value
+        end
     end
 
+    -- Use a free daily Standard x10 first when actually available, then move
+    -- straight into the largest affordable paid Standard pull.
     if CONFIG.Summon.UseDailyFreePull and type(defs.FreeLeft) == "function" and type(banner.Now) == "function" then
         local nowOk, serverNow = pcall(banner.Now)
         if nowOk then
             local freeOk, freeLeft = pcall(defs.FreeLeft, data, serverNow)
             if freeOk and type(freeLeft) == "number" and freeLeft <= 0 then
+                state.SummonDecision = "Free Standard x10 available"
                 startSummon(10, true, featured, nil, 0, data)
                 return
             end
         end
     end
 
-    local tierId = nil
+    local tierId = "normal"
     if type(banner.TierId) == "function" then
         local ok, value = pcall(banner.TierId)
-        if ok and type(value) == "string" then tierId = value end
+        if ok and type(value) == "string" and value ~= "" then tierId = value end
     end
 
     local tier = nil
     if type(banner.Tier) == "function" then
         local ok, value = pcall(banner.Tier)
         if ok and type(value) == "table" then tier = value end
-    elseif type(defs.Tier) == "function" and tierId then
+    end
+    if not tier and type(defs.Tier) == "function" then
         local ok, value = pcall(defs.Tier, tierId)
         if ok and type(value) == "table" then tier = value end
     end
 
-    if type(defs.SummonCost) ~= "function" then return end
-    local selectedCount, selectedCost
-    for _, count in ipairs(CONFIG.Summon.PullSizes) do
-        local ok, cost = pcall(defs.SummonCost, data, count, nil, tier)
-        if ok and type(cost) == "number" and cost <= gems then
-            selectedCount, selectedCost = count, cost
-            break
+    -- Descending order is deliberate: always spend on the largest batch the
+    -- current live Gem balance can afford (50 first, then 10, then 1).
+    local sizes = {}
+    for _, size in ipairs(CONFIG.Summon.PullSizes) do
+        local n = tonumber(size)
+        if n and n > 0 then sizes[#sizes + 1] = math.floor(n) end
+    end
+    table.sort(sizes, function(a, b) return a > b end)
+
+    local selectedCount, selectedCost, selectedCostSource = nil, nil, nil
+    local cheapestCost = nil
+    for _, count in ipairs(sizes) do
+        local cost, source = resolveStandardPullCost(data, count, tier)
+        if cost and cost > 0 then
+            if not cheapestCost or cost < cheapestCost then cheapestCost = cost end
+            if gems >= cost then
+                selectedCount, selectedCost, selectedCostSource = count, cost, source
+                break
+            end
         end
     end
+
     if not selectedCount then
+        state.SelectedPullSize = nil
+        state.SelectedPullCost = cheapestCost
+        state.SummonDecision = "Waiting for Gems: have=" .. tostring(gems) .. ", next pull cost=" .. tostring(cheapestCost or "unavailable")
         lastSummonAt = clockNow() + CONFIG.Summon.RetryWhenShort
         return
     end
-    if not CONFIG.Summon.SpendAllNormalGems then
-        selectedCount = 1
-        local ok, cost = pcall(defs.SummonCost, data, 1, nil, tier)
-        selectedCost = ok and tonumber(cost) or selectedCost
-    end
+
+    state.SelectedPullSize = selectedCount
+    state.SelectedPullCost = selectedCost
+    state.SummonDecision = "Selected largest affordable Standard x" .. tostring(selectedCount)
+        .. " for " .. tostring(selectedCost) .. " Gems (" .. tostring(selectedCostSource) .. ")"
+
     startSummon(selectedCount, false, featured, tierId, selectedCost, data)
 end
 
@@ -894,7 +1013,7 @@ local function nextClaim(data)
 end
 
 local function runClaims(data)
-    if not CONFIG.Rewards.Enabled or WORKERS.Claim or clockNow() < lastClaimAt then return end
+    if not CONFIG.Rewards.Enabled or not REMOTES.Claim or not MODULES.Meta or WORKERS.Claim or clockNow() < lastClaimAt then return end
     local action, id, label = nextClaim(data)
     if not action then return end
 
@@ -923,7 +1042,7 @@ end
 -- ============================================================
 
 local function runCodes(data)
-    if not CONFIG.Codes.Enabled or WORKERS.Code or clockNow() < lastCodeAt then return end
+    if not CONFIG.Codes.Enabled or not REMOTES.Code or WORKERS.Code or clockNow() < lastCodeAt then return end
     local level = tonumber(data.level)
     if not level then return end
 
@@ -967,7 +1086,7 @@ end
 -- ============================================================
 
 local function runStarUpgrade(data, targetTeam)
-    if not CONFIG.StarUpgrade.Enabled or WORKERS.Upgrade or WORKERS.Summon or clockNow() < lastUpgradeAt then return end
+    if not CONFIG.StarUpgrade.Enabled or not REMOTES.Level or WORKERS.Upgrade or WORKERS.Summon or clockNow() < lastUpgradeAt then return end
     if type(targetTeam) ~= "table" then return end
 
     local dupes = type(data.dupes) == "table" and data.dupes or {}
@@ -1099,6 +1218,9 @@ local function status()
         ConfirmedOwnedHeroes = data and #collectHeroKeys(data) or state.ConfirmedOwnedHeroes,
         LastAction = state.LastAction,
         LastSummon = state.LastSummon,
+        SummonDecision = state.SummonDecision,
+        SelectedPullSize = state.SelectedPullSize,
+        SelectedPullCost = state.SelectedPullCost,
         SummonRequestState = WORKERS.Summon and (WORKERS.Summon.Done and "response_ready" or "request_pending") or "idle",
         DelayedSummonResponses = #ORPHANED_SUMMONS,
         LastClaim = state.LastClaim,
@@ -1108,6 +1230,7 @@ local function status()
             and currentWebhookUrl() ~= ""
             and not string.find(currentWebhookUrl(), "REPLACE_WITH_", 1, true),
         LastError = state.LastError,
+        OptionalModules = OPTIONAL_MODULE_STATE,
         AutoSellHeroes = "Unavailable: the discovered AutoSell client feature is gear-only; no hero-sell request is sent.",
         XpScrolls = "Disabled: exact scroll arguments are not present in the supplied callsite evidence.",
     }
@@ -1121,7 +1244,7 @@ GEN.RollBrawlHeadless = {
     Version = VERSION,
 }
 
-print("[RB-FARM] Headless farm v" .. VERSION .. " loaded; auto-start enabled. Mode=INFINITE_ONLY; summon watchdog active; no movement.")
+print("[RB-FARM] Headless farm v" .. VERSION .. " loaded; auto-start enabled. Largest-affordable Standard summon priority active; no movement.")
 if CONFIG.AutoStart then
     task.defer(start)
 end
