@@ -1,6 +1,6 @@
 --[[
     ROLL BRAWL / ANIME PIXEL LEGENDS - UNIFIED HEADLESS FARM
-    Version: 3.9-FINAL (All-Accounts, Zero Log Spam / No File Dumping, Pet Slot Guard)
+    Version: 3.9-FINAL (Raid rb_twin + Story + Infinite, Separate Webhooks, DragonBun/ShavedIce Kitchen)
 ]]
 
 local VERSION = "3.9-FINAL"
@@ -28,25 +28,26 @@ local CONFIG = {
     },
 
     Farm = {
-        Mode = "STORY > INFINITE_LOBBY",
+        Mode = "RAID(rb_twin) > STORY > INFINITE_LOBBY",
         ResumeInfiniteIfPaused = true,
+    },
+
+    Raid = {
+        Enabled = true,
+        Boss = "rb_twin",
+        MaxDifficulty = 3,          -- 1 = Normal (~56.7k), 2 = Nightmare (~130.4k), 3 = Abyss (~255.2k)
+        PowerBuffer = 1.05,         -- 5% safety margin above visible UI recommended power
+        RecheckSeconds = 1200,      -- 20 minutes recheck when account has not reached Difficulty 1 yet
+        FailPauseSeconds = 1200,    -- 20 minutes pause after defeat / giveup
+        LoopDelay = 2.0,
+        StartTimeout = 14.0,
+        LobbyTimeout = 15.0,
     },
 
     WorldBoss = {
         Enabled = false,
         RetryDelay = 45,
         PollDelay = 20,
-    },
-
-    BossRush = {
-        Enabled = false,
-        RushId = "bijuu",
-        PowerSlack = 5000,
-        RetryDelay = 60,
-        FailPauseSeconds = 900,
-        MaxZeroProgressFails = 2,
-        ResultGrace = 2.5,
-        TransitionTimeout = 120,
     },
 
     Tutorial = {
@@ -112,6 +113,7 @@ local CONFIG = {
     Ramen = {
         Enabled = true,
         AutoCraft = true,
+        AllowedDishes = {"dragonbun", "shavedice"},
         RetryDelay = 30,
     },
 
@@ -189,7 +191,8 @@ local CONFIG = {
 
     Notify = {
         Enabled = true,
-        WebhookURL = "https://discord.com/api/webhooks/1581495781129715872/Kf9x7Lr-yi76kdnWdQCWx5ehsukmp6bUJWNiwBhk64Oc3ffhl_SzoBHqycv7A772zDEx",
+        SummonWebhookURL = "https://discord.com/api/webhooks/1581495781129715872/Kf9x7Lr-yi76kdnWdQCWx5ehsukmp6bUJWNiwBhk64Oc3ffhl_SzoBHqycv7A772zDEx",
+        DropWebhookURL = "https://discord.com/api/webhooks/1582555075421671494/E2zxlM1BcTE97ihP6BJHPMOfd9pbiWVY18NaMvIHH3brfeU-xoIeFFJ38XYm9alDPng6",
     },
 }
 
@@ -237,7 +240,8 @@ local STATE = {
     SelectedPullCost = nil,
     LastClaim = nil,
     LastCode = nil,
-    LastWebhook = nil,
+    LastSummonWebhook = nil,
+    LastDropWebhook = nil,
     LastRevive = nil,
     LastGear = nil,
     LastCrest = nil,
@@ -245,12 +249,14 @@ local STATE = {
     LastRamen = nil,
     LastPet = nil,
     LastAuction = nil,
+    LastRaid = "monitoring",
     LastTeam = {},
     Cycles = 0,
 }
 
 local MODULES = {}
 local REMOTES = {}
+local CONNECTIONS = {}
 local OPTIONAL_MODULE_STATE = {}
 local OPTIONAL_MODULE_RETRY_AT = {}
 local OPTIONAL_MODULE_DEFS = {}
@@ -258,6 +264,7 @@ local WORKERS = {}
 local ORPHANED_SUMMONS = {}
 local CODE_ATTEMPTED = {}
 local HIGH_STAR_LAST_ALERT = {}
+local RARE_DROP_LAST_ALERT = {}
 local SALVAGE_ACTION_CACHE = nil
 local RAMEN_ACTION_CACHE = nil
 local EVOLVE_ACTION_CACHE = nil
@@ -266,12 +273,32 @@ local SESSION_PET_SLOTS = {}
 local SESSION_PET_EQUIP_COOLDOWN = {}
 local SESSION_LOCKED_PETS = {}
 
+local RAID_STATE = {
+    InLobby = false,
+    InRaid = false,
+    LobbySince = 0,
+    LastLobbyStartTry = 0,
+    BusyUntil = 0,
+    LastEndTick = 0,
+    CooldownUntil = 0,
+    CooldownReason = nil,
+    ActiveDiff = nil,
+    BlockedDiff = {},
+    TeamUnits = {},
+    ListenersAttached = false,
+}
+
 local UI_CACHE = {
     NextScanAt = 0,
     Root = nil,
     InfinitePaused = nil,
-    RushResult = nil,
     RevivePanel = nil,
+}
+
+local DIFF_NAMES = {
+    [1] = "Normal",
+    [2] = "Nightmare",
+    [3] = "Abyss",
 }
 
 local function clockNow()
@@ -286,7 +313,6 @@ local LOG_BUFFER = {}
 GEN.RollBrawlLogs = LOG_BUFFER
 
 local function logEvent()
-    -- Logging and file/clipboard dumping intentionally disabled for quiet multi-account runs
 end
 
 local function flushLogFile()
@@ -382,13 +408,13 @@ local function startOptionalModules(client, shared)
         {"LevelUI", client},
         {"StoryUI", client},
         {"SharedStory", shared, "Story"},
+        {"SharedRaid", shared, "Raid"},
+        {"Equip", shared},
         {"WorldBoss", shared},
         {"Tavern", shared},
-        {"BossRush", shared},
         {"ServerClock", shared},
         {"Crests", shared},
         {"Balance", shared},
-        {"BossRushUI", client},
         {"ReviveUI", client},
         {"EvolveUI", client},
         {"Evolve", shared},
@@ -422,7 +448,6 @@ local function refreshOptionalRemotes()
         {"Code", "RemoteFunction"},
         {"Level", "RemoteFunction"},
         {"WorldBoss", "RemoteFunction"},
-        {"Rush", "RemoteFunction"},
         {"Story", "RemoteFunction"},
         {"Tutorial", "RemoteFunction"},
         {"Crest", "RemoteFunction"},
@@ -432,60 +457,16 @@ local function refreshOptionalRemotes()
         {"Ramen", "RemoteFunction"},
         {"Pet", "RemoteFunction"},
         {"Auction", "RemoteFunction"},
+        {"Raid", "RemoteFunction"},
+        {"Party", "RemoteEvent"},
+        {"Battle", "RemoteEvent"},
+        {"GiveReward", "RemoteEvent"},
     }
     for _, item in ipairs(optionalRemotes) do
         if not REMOTES[item[1]] then
             REMOTES[item[1]] = findRemote(item[1], item[2])
         end
     end
-end
-
-local function initialize()
-    if RUNTIME.Initialized then
-        refreshOptionalModules()
-        refreshOptionalRemotes()
-        return true
-    end
-    if not game:IsLoaded() then return false end
-
-    setupAntiAfk()
-
-    local client = getChild(ReplicatedStorage, "Client")
-    local shared = getChild(ReplicatedStorage, "Shared")
-    if not client or not shared then
-        setError("Initialization waiting: ReplicatedStorage.Client/Shared not ready")
-        return false
-    end
-
-    local ui, uiErr = requireModule(client, "UI")
-    if not ui then setError("Summon initialization: " .. safeText(uiErr)); return false end
-    MODULES.UI = ui
-
-    local defs, defsErr = requireModule(shared, "Defs")
-    if not defs then setError("Summon initialization: " .. safeText(defsErr)); return false end
-    MODULES.Defs = defs
-
-    local roll = findRemote("Roll", "RemoteFunction")
-    if not roll then
-        setError("Required summon remote unavailable: ReplicatedStorage.Remotes.Roll (RemoteFunction)")
-        return false
-    end
-    REMOTES.Roll = roll
-
-    local ok, data = pcall(function() return MODULES.UI.Data() end)
-    if not ok or type(data) ~= "table" or tonumber(data.gems) == nil then
-        setError("UI.Data() or Gems field is not ready; summon core will retry")
-        return false
-    end
-
-    RUNTIME.Initialized = true
-    STATE.LastAction = "Summon core initialized"
-    STATE.SummonDecision = "Ready; selecting the largest affordable Standard pull"
-    clearError()
-
-    startOptionalModules(client, shared)
-    refreshOptionalRemotes()
-    return true
 end
 
 local function getData()
@@ -533,19 +514,12 @@ local function refreshUiCache()
 
     local hud = root:FindFirstChild("HUD")
     UI_CACHE.InfinitePaused = hud and hud:FindFirstChild("InfinitePaused") or nil
-    UI_CACHE.RushResult = root:FindFirstChild("RushResult") or (hud and hud:FindFirstChild("RushResult")) or root:FindFirstChild("RushResult", true)
     UI_CACHE.RevivePanel = root:FindFirstChild("Revive") or (hud and hud:FindFirstChild("Revive")) or root:FindFirstChild("Revive", true)
 end
 
 local function infinitePaused()
     refreshUiCache()
     local obj = UI_CACHE.InfinitePaused
-    return obj ~= nil and obj.Parent ~= nil and obj:IsA("GuiObject") and obj.Visible == true
-end
-
-local function bossRushResultVisible()
-    refreshUiCache()
-    local obj = UI_CACHE.RushResult
     return obj ~= nil and obj.Parent ~= nil and obj:IsA("GuiObject") and obj.Visible == true
 end
 
@@ -755,6 +729,9 @@ local function completedWorker(name)
     return worker
 end
 
+-- ============================================================================
+-- SEPARATED WEBHOOKS: SUMMON WEBHOOK vs RAID DROP WEBHOOK (SECRET + LIMITED ONLY)
+-- ============================================================================
 local function requestFunction()
     local requestFn = GEN and (GEN.request or GEN.http_request)
     if type(requestFn) ~= "function" and _G then
@@ -769,24 +746,31 @@ local function requestFunction()
     return type(requestFn) == "function" and requestFn or nil
 end
 
-local function currentWebhookUrl()
-    local privateUrl = GEN and GEN.RollBrawlWebhook
-    if type(privateUrl) == "string" and string.find(privateUrl, "https://discord.com/api/webhooks/", 1, true) == 1 then
-        return privateUrl
-    end
-    return CONFIG.Notify.WebhookURL
+local function isValidWebhook(url)
+    return type(url) == "string"
+        and url ~= ""
+        and not string.find(url, "REPLACE_WITH_", 1, true)
+        and string.find(url, "https://", 1, true) == 1
 end
 
-local function postWebhook(content)
-    local webhookUrl = currentWebhookUrl()
-    if not CONFIG.Notify.Enabled
-        or type(webhookUrl) ~= "string"
-        or webhookUrl == ""
-        or string.find(webhookUrl, "REPLACE_WITH_", 1, true) then
-        STATE.LastWebhook = "not_configured"
+local function resolveSummonWebhookUrl()
+    local override = GEN and (GEN.RollBrawlSummonWebhook or GEN.RollBrawlWebhook)
+    if isValidWebhook(override) then return override end
+    return CONFIG.Notify.SummonWebhookURL
+end
+
+local function resolveDropWebhookUrl()
+    local override = GEN and GEN.RollBrawlDropWebhook
+    if isValidWebhook(override) then return override end
+    return CONFIG.Notify.DropWebhookURL
+end
+
+local function postWebhookTo(webhookUrl, payloadTable, stateKey)
+    if not CONFIG.Notify.Enabled or not isValidWebhook(webhookUrl) then
+        STATE[stateKey] = "not_configured"
         return false
     end
-    local body = HttpService:JSONEncode({content = content})
+    local body = HttpService:JSONEncode(payloadTable)
     local requestFn = requestFunction()
     if requestFn then
         local ok, response = pcall(requestFn, {
@@ -798,20 +782,20 @@ local function postWebhook(content)
         if ok then
             local statusCode = type(response) == "table" and tonumber(response.StatusCode or response.Status) or nil
             if not statusCode or (statusCode >= 200 and statusCode < 300) then
-                STATE.LastWebhook = "sent"
+                STATE[stateKey] = "sent"
                 return true
             end
-            STATE.LastWebhook = "http_" .. tostring(statusCode)
+            STATE[stateKey] = "http_" .. tostring(statusCode)
             return false
         end
-        STATE.LastWebhook = "request_error"
+        STATE[stateKey] = "request_error"
         return false
     end
 
     local ok = pcall(function()
         HttpService:PostAsync(webhookUrl, body, Enum.HttpContentType.ApplicationJson)
     end)
-    STATE.LastWebhook = ok and "sent" or "http_unavailable"
+    STATE[stateKey] = ok and "sent" or "http_unavailable"
     return ok
 end
 
@@ -823,11 +807,9 @@ end
 
 local function notifyHighStars(found, source)
     if type(found) ~= "table" or #found == 0 or not CONFIG.Notify.Enabled then return end
-    local webhookUrl = currentWebhookUrl()
-    if type(webhookUrl) ~= "string"
-        or webhookUrl == ""
-        or string.find(webhookUrl, "REPLACE_WITH_", 1, true) then
-        STATE.LastWebhook = "not_configured"
+    local webhookUrl = resolveSummonWebhookUrl()
+    if not isValidWebhook(webhookUrl) then
+        STATE.LastSummonWebhook = "not_configured"
         return
     end
     local nowAt = clockNow()
@@ -843,9 +825,112 @@ local function notifyHighStars(found, source)
     local message = "🌟 **6★+ FIGHTER FOUND**\nAccount: `" .. safeText(LocalPlayer and LocalPlayer.Name) .. "`" ..
         "\nSource: " .. safeText(source) .. "\n" .. table.concat(lines, "\n") ..
         "\nPlace: `" .. tostring(game.PlaceId) .. "`"
-    task.spawn(function() postWebhook(message) end)
+    task.spawn(function()
+        postWebhookTo(webhookUrl, {content = message}, "LastSummonWebhook")
+    end)
 end
 
+-- Classify ONLY Secret Drops (SecretPiece / eq_tw_scythe) and Limited Drops (THE GOLDEN AGE / Equip.Maps[...].limited)
+local function classifyRareRaidDrop(itemKey)
+    if type(itemKey) ~= "string" or itemKey == "" then return nil, nil end
+
+    local raidMod = MODULES.SharedRaid
+    local equipMod = MODULES.Equip
+    local defs = type(equipMod) == "table" and equipMod.Defs or nil
+    local def = type(defs) == "table" and defs[itemKey] or nil
+    local displayName = (type(def) == "table" and type(def.name) == "string" and def.name) or itemKey
+
+    -- 1. Check Secret Drop (e.g. eq_tw_scythe / Fused Devil Scythe)
+    if itemKey == "eq_tw_scythe" then
+        return "SECRET DROP", displayName
+    end
+    if type(raidMod) == "table" and type(raidMod.SecretPiece) == "table" then
+        for _, secretKey in pairs(raidMod.SecretPiece) do
+            if secretKey == itemKey then
+                return "SECRET DROP", displayName
+            end
+        end
+    end
+
+    -- 2. Check Limited Drop (Equip.Maps[...].limited or def.limited)
+    if type(def) == "table" then
+        if def.limited == true then
+            return "LIMITED DROP", displayName
+        end
+        local maps = type(equipMod) == "table" and equipMod.Maps or nil
+        local mapInfo = def.map and type(maps) == "table" and maps[def.map] or nil
+        if type(mapInfo) == "table" and type(mapInfo.limited) == "table" then
+            for _, limKey in pairs(mapInfo.limited) do
+                if limKey == itemKey then
+                    return "LIMITED DROP", displayName
+                end
+            end
+        end
+    end
+
+    return nil, nil
+end
+
+local function notifyRareRaidDrop(itemKey, bossKey, diff)
+    if not CONFIG.Notify.Enabled then return end
+    local webhookUrl = resolveDropWebhookUrl()
+    if not isValidWebhook(webhookUrl) then
+        STATE.LastDropWebhook = "not_configured"
+        return
+    end
+
+    local dropTag, displayName = classifyRareRaidDrop(itemKey)
+    if not dropTag then return end
+
+    local nowAt = clockNow()
+    local sig = itemKey .. "_" .. tostring(math.floor(nowAt / 10))
+    if RARE_DROP_LAST_ALERT[sig] then return end
+    RARE_DROP_LAST_ALERT[sig] = nowAt
+
+    local raidMod = MODULES.SharedRaid
+    local bossName = (type(raidMod) == "table" and type(raidMod.Bosses) == "table" and type(raidMod.Bosses[bossKey]) == "table" and raidMod.Bosses[bossKey].name)
+        or tostring(bossKey or CONFIG.Raid.Boss)
+    local diffLabel = DIFF_NAMES[diff] or tostring(diff or "?")
+    local icon = (dropTag == "SECRET DROP") and "👑" or "✨"
+
+    local message = string.format(
+        "%s **%s OBTAINED**\nAccount: `%s`\nDrop: **%s** (`%s`)\nRaid: %s (%s)\nPlace: `%s`",
+        icon,
+        dropTag,
+        safeText(LocalPlayer and LocalPlayer.Name),
+        displayName,
+        itemKey,
+        bossName,
+        diffLabel,
+        tostring(game.PlaceId)
+    )
+
+    task.spawn(function()
+        postWebhookTo(webhookUrl, {content = message}, "LastDropWebhook")
+    end)
+end
+
+local function scanTableForRareDrops(tbl, bossKey, diff, seen)
+    if type(tbl) ~= "table" then return end
+    seen = seen or {}
+    if seen[tbl] then return end
+    seen[tbl] = true
+
+    for k, v in pairs(tbl) do
+        if type(k) == "string" then
+            notifyRareRaidDrop(k, bossKey, diff)
+        end
+        if type(v) == "string" then
+            notifyRareRaidDrop(v, bossKey, diff)
+        elseif type(v) == "table" then
+            scanTableForRareDrops(v, bossKey, diff, seen)
+        end
+    end
+end
+
+-- ============================================================================
+-- SUMMON & TUTORIAL LOGIC
+-- ============================================================================
 local function heroKeyFromResult(item)
     if type(item) == "string" then
         if MODULES.Defs.Chars and MODULES.Defs.Chars[item] then return item end
@@ -1267,6 +1352,9 @@ local function processSummonWorker(data)
     RUNTIME.LastSummonAt = clockNow() + CONFIG.Summon.RetryAfterSuccess
 end
 
+-- ============================================================================
+-- CLAIMS, CODES & STAR UPGRADES
+-- ============================================================================
 local function milestoneReady(data, item)
     if type(item) ~= "table" or item.id == nil or type(MODULES.Meta.MilestoneProgress) ~= "function" then return false end
     if type(data.ms) == "table" and truthy(data.ms[item.id]) then return false end
@@ -1407,15 +1495,13 @@ local function processUpgradeWorker(data)
     end
 end
 
+-- ============================================================================
+-- FARM STATE & HELPERS (RAID RB_TWIN + WORLD BOSS + STORY + INFINITE LOBBY)
+-- ============================================================================
 local FARM_STATE = {
     WorldBossDone = {},
     WorldBossRetryAt = 0,
     WorldBossRun = nil,
-
-    RushRun = nil,
-    RushFail = nil,
-    RushRetryAt = 0,
-    LastRushAutoSettingAt = 0,
 
     StoryRun = nil,
     StoryFail = nil,
@@ -1465,19 +1551,17 @@ local function getStoryInProgress()
     return value
 end
 
-local function getBossRushInProgress()
-    local rushUI = MODULES.BossRushUI
-    if not rushUI or type(rushUI.InRush) ~= "function" then return nil end
-    local ok, value = pcall(rushUI.InRush)
-    if not ok or type(value) ~= "boolean" then return nil end
-    return value
-end
-
 local function getTeamPower(data)
     local meta = MODULES.Meta
-    if not meta or type(meta.TeamPower) ~= "function" then return nil end
-    local ok, value = pcall(meta.TeamPower, data)
-    return ok and tonumber(value) or nil
+    if meta and type(meta.TeamPower) == "function" then
+        local ok, value = pcall(meta.TeamPower, data)
+        if ok and tonumber(value) then return tonumber(value) end
+    end
+    if LocalPlayer then
+        local attr = tonumber(LocalPlayer:GetAttribute("Power"))
+        if attr then return attr end
+    end
+    return nil
 end
 
 local function getStoryProgress(data, diff, stage)
@@ -1488,6 +1572,293 @@ local function getStoryProgress(data, diff, stage)
     return tonumber(progress[stage]) or 0
 end
 
+-- ============================================================================
+-- AUTO-RAID SYSTEM (RB_TWIN ONLY, 20-MIN RECHECK / DEFEAT COOLDOWN)
+-- ============================================================================
+local function triggerRaidFailureCooldown(failedDiff, reason)
+    RAID_STATE.InRaid = false
+    RAID_STATE.InLobby = false
+    RAID_STATE.BusyUntil = 0
+    RAID_STATE.CooldownUntil = clockNow() + (tonumber(CONFIG.Raid.FailPauseSeconds) or 1200)
+    RAID_STATE.CooldownReason = reason or "defeat"
+    RAID_STATE.LastEndTick = clockNow()
+
+    local d = tonumber(failedDiff) or RAID_STATE.ActiveDiff
+    if d and d > 1 then
+        RAID_STATE.BlockedDiff[d] = true
+    end
+    RAID_STATE.ActiveDiff = nil
+
+    task.defer(function()
+        if REMOTES.Revive then
+            pcall(function() REMOTES.Revive:InvokeServer("giveup") end)
+        end
+        task.wait(0.5)
+        if REMOTES.Raid then
+            pcall(function() REMOTES.Raid:InvokeServer("back") end)
+        end
+    end)
+end
+
+local function attachRaidListeners()
+    if RAID_STATE.ListenersAttached then return end
+    if not REMOTES.Party or not REMOTES.Battle then return end
+    RAID_STATE.ListenersAttached = true
+
+    if LocalPlayer then
+        CONNECTIONS[#CONNECTIONS + 1] = LocalPlayer.AttributeChanged:Connect(function(attr)
+            if attr == "Power" or attr == "Level" then
+                table.clear(RAID_STATE.BlockedDiff)
+            end
+        end)
+    end
+
+    CONNECTIONS[#CONNECTIONS + 1] = REMOTES.Party.OnClientEvent:Connect(function(action, data)
+        if action == "party" and type(data) == "table" then
+            local wasLobby = RAID_STATE.InLobby
+            RAID_STATE.InLobby = (data.state == "lobby")
+            RAID_STATE.InRaid = (data.state == "fight")
+            if RAID_STATE.InLobby and not wasLobby then
+                RAID_STATE.LobbySince = clockNow()
+                RAID_STATE.LastLobbyStartTry = 0
+            end
+            if RAID_STATE.InRaid then
+                RAID_STATE.BusyUntil = 0
+            end
+        elseif action == "closed" then
+            RAID_STATE.InLobby = false
+            RAID_STATE.InRaid = false
+            RAID_STATE.BusyUntil = 0
+            RAID_STATE.ActiveDiff = nil
+        end
+    end)
+
+    CONNECTIONS[#CONNECTIONS + 1] = REMOTES.Battle.OnClientEvent:Connect(function(action, data)
+        if action == "state" and type(data) == "table" then
+            RAID_STATE.InRaid = (data.raid ~= nil)
+            if RAID_STATE.InRaid then
+                RAID_STATE.InLobby = false
+                RAID_STATE.BusyUntil = 0
+            end
+            table.clear(RAID_STATE.TeamUnits)
+            if type(data.team) == "table" then
+                for _, u in pairs(data.team) do
+                    if type(u) == "table" and u.id then
+                        RAID_STATE.TeamUnits[u.id] = {
+                            alive = (u.alive ~= false) and ((u.hp or 1) > 0),
+                            evo = u.evo,
+                            lv = u.lv,
+                        }
+                    end
+                end
+            end
+        elseif action == "die" and type(data) == "table" and RAID_STATE.InRaid then
+            if data.id and RAID_STATE.TeamUnits[data.id] then
+                RAID_STATE.TeamUnits[data.id].alive = false
+                local anyAlive = false
+                for _, u in pairs(RAID_STATE.TeamUnits) do
+                    if u.alive then
+                        anyAlive = true
+                        break
+                    end
+                end
+                if not anyAlive then
+                    triggerRaidFailureCooldown(RAID_STATE.ActiveDiff, "squad_wipe")
+                end
+            end
+        elseif action == "raidend" and type(data) == "table" then
+            RAID_STATE.InRaid = false
+            RAID_STATE.InLobby = false
+            RAID_STATE.BusyUntil = 0
+            RAID_STATE.LastEndTick = clockNow()
+            local finishedDiff = tonumber(data.diff) or RAID_STATE.ActiveDiff
+            RAID_STATE.ActiveDiff = nil
+
+            if data.result == "win" then
+                STATE.LastRaid = "won diff " .. tostring(finishedDiff or "?")
+                scanTableForRareDrops(data, data.boss or CONFIG.Raid.Boss, finishedDiff)
+                task.delay(1.5, function()
+                    if REMOTES.Raid then
+                        pcall(function() REMOTES.Raid:InvokeServer("back") end)
+                    end
+                end)
+            else
+                triggerRaidFailureCooldown(finishedDiff, tostring(data.result or "defeat"))
+            end
+        end
+    end)
+
+    if REMOTES.GiveReward and REMOTES.GiveReward:IsA("RemoteEvent") then
+        CONNECTIONS[#CONNECTIONS + 1] = REMOTES.GiveReward.OnClientEvent:Connect(function(...)
+            scanTableForRareDrops({...}, CONFIG.Raid.Boss, RAID_STATE.ActiveDiff)
+        end)
+    end
+end
+
+local function evaluateRaidSquad(data)
+    local equippedCount, evoCount, totalLv = 0, 0, 0
+    if type(data.team) == "table" then
+        for i = 1, 4 do
+            local key = data.team[i]
+            if type(key) == "string" and key ~= "" then
+                equippedCount = equippedCount + 1
+                if type(data.evo) == "table" and data.evo[key] == true then
+                    evoCount = evoCount + 1
+                end
+                totalLv = totalLv + heroLevel(data, key, nil)
+            end
+        end
+    end
+    local avgLv = (equippedCount > 0) and (totalLv / equippedCount) or 0
+    return equippedCount, evoCount, avgLv
+end
+
+local function getRaidRequiredPower(diff)
+    local raidMod = MODULES.SharedRaid
+    local buffer = tonumber(CONFIG.Raid.PowerBuffer) or 1.05
+    if type(raidMod) == "table" and type(raidMod.Rec) == "function" then
+        local ok, val = pcall(raidMod.Rec, CONFIG.Raid.Boss, diff)
+        if ok and type(val) == "number" and val > 0 then
+            return val * buffer
+        end
+    end
+    local info = type(raidMod) == "table" and type(raidMod.Diffs) == "table" and raidMod.Diffs[diff] or nil
+    if not info then return math.huge end
+    local scale = (type(raidMod.RecScale) == "table" and raidMod.RecScale[diff]) or 1
+    return (tonumber(info.rec) or 0) * scale * 1.26 * 1.5 * buffer
+end
+
+local function getBestRaidDifficulty(data, power)
+    local currentPower = tonumber(power) or (LocalPlayer and tonumber(LocalPlayer:GetAttribute("Power"))) or 0
+    local equippedCount, evoCount, avgLv = evaluateRaidSquad(data)
+
+    -- Must have a full 4-hero squad equipped
+    if equippedCount < 4 then
+        return nil
+    end
+
+    for diff = math.min(tonumber(CONFIG.Raid.MaxDifficulty) or 3, 3), 1, -1 do
+        if not RAID_STATE.BlockedDiff[diff] then
+            local reqPower = getRaidRequiredPower(diff)
+            local squadReady = true
+
+            if diff == 3 then
+                squadReady = (evoCount == 4) and (avgLv >= 95)
+            elseif diff == 2 then
+                squadReady = (evoCount == 4) and (avgLv >= 80)
+            end
+
+            if currentPower >= reqPower and squadReady then
+                return diff
+            end
+        end
+    end
+
+    -- Has NOT reached Difficulty 1 yet -> return nil
+    return nil
+end
+
+local function processRaidWorkers()
+    local startWorker = completedWorker("RaidStart")
+    if not startWorker then return end
+
+    local res = startWorker.Result
+    local diff = startWorker.Meta and startWorker.Meta.Diff or 1
+    if startWorker.Ok and res ~= false and (type(res) ~= "table" or res.ok ~= false) then
+        RAID_STATE.ActiveDiff = diff
+        STATE.LastRaid = "active diff " .. tostring(diff)
+    else
+        RAID_STATE.BusyUntil = clockNow() + 5
+        if diff > 1 then
+            RAID_STATE.BlockedDiff[diff] = true
+            STATE.LastRaid = "diff " .. tostring(diff) .. " locked; stepping down"
+        else
+            STATE.LastRaid = "create rejected (no energy/busy)"
+        end
+    end
+end
+
+local function runAutoRaid(data, worldReady, power, infiniteActive)
+    if not CONFIG.Raid.Enabled or not REMOTES.Raid or not MODULES.SharedRaid then return false end
+    attachRaidListeners()
+
+    local now = clockNow()
+
+    -- If currently in an active raid lobby or raid battle, yield scheduler to the raid
+    if RAID_STATE.InRaid then
+        STATE.LastRaid = "fighting diff " .. tostring(RAID_STATE.ActiveDiff or "?")
+        return true
+    end
+
+    if RAID_STATE.InLobby then
+        local lobbyAge = now - (RAID_STATE.LobbySince or now)
+        if lobbyAge > (tonumber(CONFIG.Raid.LobbyTimeout) or 15) then
+            RAID_STATE.InLobby = false
+            RAID_STATE.BusyUntil = now + 3
+            launchWorker("RaidLeave", function()
+                return REMOTES.Raid:InvokeServer("leave")
+            end, {})
+        elseif lobbyAge >= 1.5 and (now - (RAID_STATE.LastLobbyStartTry or 0)) >= 2.0 then
+            RAID_STATE.LastLobbyStartTry = now
+            task.spawn(function()
+                pcall(function() REMOTES.Raid:InvokeServer("start") end)
+            end)
+        end
+        STATE.LastRaid = "in lobby"
+        return true
+    end
+
+    if WORKERS.RaidStart or WORKERS.RaidLeave then
+        return true
+    end
+
+    -- Respect 20-minute cooldown (either after defeat or after failing Diff 1 readiness check)
+    if now < (RAID_STATE.CooldownUntil or 0) then
+        local left = math.ceil(RAID_STATE.CooldownUntil - now)
+        STATE.LastRaid = string.format("cooldown (%s: %ds)", tostring(RAID_STATE.CooldownReason or "wait"), left)
+        return false
+    end
+
+    if now < math.max((RAID_STATE.LastEndTick or 0) + (CONFIG.Raid.LoopDelay or 2.0), RAID_STATE.BusyUntil or 0) then
+        return false
+    end
+
+    -- Only initiate a new raid from the main world / infinite lobby
+    if worldReady ~= true and not infiniteActive then
+        return false
+    end
+
+    local diff = getBestRaidDifficulty(data, power)
+    if not diff then
+        -- Account has not reached Difficulty 1 yet -> wait 20 minutes before rechecking while farming Story/Infinite
+        RAID_STATE.CooldownUntil = now + (tonumber(CONFIG.Raid.RecheckSeconds) or 1200)
+        RAID_STATE.CooldownReason = "below_diff1_recheck"
+        STATE.LastRaid = "not ready for Diff 1; rechecking in 20m"
+        return false
+    end
+
+    RAID_STATE.BusyUntil = now + (tonumber(CONFIG.Raid.StartTimeout) or 14.0)
+    local bossKey = CONFIG.Raid.Boss
+    local started = launchWorker("RaidStart", function()
+        local res = REMOTES.Raid:InvokeServer("create", diff, bossKey)
+        if res ~= false and (type(res) ~= "table" or res.ok ~= false) then
+            task.wait(0.45)
+            REMOTES.Raid:InvokeServer("start")
+        end
+        return res
+    end, {Diff = diff, Boss = bossKey})
+
+    if started then
+        STATE.LastAction = "Starting Raid (" .. tostring(bossKey) .. " diff " .. tostring(diff) .. ")"
+        STATE.LastRaid = "starting diff " .. tostring(diff)
+        return true
+    end
+    return false
+end
+
+-- ============================================================================
+-- WORLD BOSS
+-- ============================================================================
 local function requestWorldBossFight(epoch)
     if not REMOTES.WorldBoss or WORKERS.WorldBossFight then return false end
     local started = launchWorker("WorldBossFight", function()
@@ -1548,8 +1919,8 @@ end
 
 local function runWorldBoss(worldReady, infiniteActive)
     if not CONFIG.WorldBoss.Enabled or not REMOTES.WorldBoss or not MODULES.WorldBoss or not MODULES.Tavern then return false end
-    if FARM_STATE.StoryRun or FARM_STATE.RushRun or FARM_STATE.StoryStartPending or FARM_STATE.StoryLeavePending
-        or WORKERS.StoryStart or WORKERS.StoryLeave or WORKERS.BossRushStart or WORKERS.BossRushLeave then
+    if FARM_STATE.StoryRun or FARM_STATE.StoryStartPending or FARM_STATE.StoryLeavePending
+        or WORKERS.StoryStart or WORKERS.StoryLeave then
         return false
     end
     if worldReady ~= true and not infiniteActive then return false end
@@ -1595,86 +1966,9 @@ local function runWorldBoss(worldReady, infiniteActive)
     return WORKERS.WorldBossView ~= nil
 end
 
-local function processBossRushWorkers()
-    local startWorker = completedWorker("BossRushStart")
-    if startWorker then
-        local response = startWorker.Result
-        if startWorker.Ok and type(response) == "table" and response.ok == true then
-            FARM_STATE.RushRun = {
-                StartedAt = clockNow(),
-                BeforeClearAt = startWorker.Meta.BeforeClearAt or 0,
-                BeforeBest = startWorker.Meta.BeforeBest or 0,
-                RequestedIndex = startWorker.Meta.Index or 1,
-                RequiredPower = startWorker.Meta.RequiredPower,
-                PowerAtStart = startWorker.Meta.Power,
-                LeaveRetryAt = 0,
-            }
-            FARM_STATE.TransitionUntil = clockNow() + 8
-            STATE.LastAction = "Boss Rush started"
-        else
-            FARM_STATE.RushRetryAt = clockNow() + CONFIG.BossRush.RetryDelay
-            STATE.LastAction = "Boss Rush start rejected; backing off"
-        end
-    end
-
-    local leaveWorker = completedWorker("BossRushLeave")
-    if leaveWorker then
-        local response = leaveWorker.Result
-        if leaveWorker.Ok and type(response) == "table" and response.ok == true then
-            FARM_STATE.RushRun = nil
-            FARM_STATE.TransitionUntil = clockNow() + 4
-            STATE.LastAction = "Returned to Infinite lobby from Boss Rush"
-        else
-            if FARM_STATE.RushRun then
-                FARM_STATE.RushRun.LeaveRetryAt = clockNow() + 6
-            end
-            STATE.LastAction = "Boss Rush exit rejected; retrying"
-        end
-    end
-end
-
-local function finishBossRush()
-    local run = FARM_STATE.RushRun
-    if not run then return false end
-    if WORKERS.BossRushLeave then return true end
-
-    local resultVisible = bossRushResultVisible()
-    local inRush = getBossRushInProgress()
-    local now = clockNow()
-
-    if not resultVisible then
-        if inRush == true then
-            if now - (run.StartedAt or now) > CONFIG.BossRush.TransitionTimeout then
-                launchWorker("BossRushLeave", function()
-                    return REMOTES.Rush:InvokeServer("leave")
-                end, {Timeout = true})
-                return true
-            end
-            return true
-        end
-        if inRush == nil and now - (run.StartedAt or now) < 20 then
-            return true
-        end
-        FARM_STATE.RushRun = nil
-        FARM_STATE.RushRetryAt = now + CONFIG.BossRush.RetryDelay
-        return false
-    end
-
-    if now < (run.LeaveRetryAt or 0) then return true end
-    local started = launchWorker("BossRushLeave", function()
-        return REMOTES.Rush:InvokeServer("leave")
-    end, {})
-    run.LeaveRetryAt = now + (started and 8 or 5)
-    return true
-end
-
-local function runBossRush()
-    if not CONFIG.BossRush.Enabled or not REMOTES.Rush or not MODULES.BossRush then return false end
-    if WORKERS.BossRushStart or WORKERS.BossRushLeave then return true end
-    if FARM_STATE.RushRun then return finishBossRush() end
-    return false
-end
-
+-- ============================================================================
+-- STORY MODE
+-- ============================================================================
 local function startStory(stage, diff, data, power, required, isRepeatFarm)
     if WORKERS.StoryStart or WORKERS.StoryLeave or FARM_STATE.StoryLeavePending then return false end
     local progress = getStoryProgress(data, diff, stage) or 0
@@ -2030,6 +2324,9 @@ local function runStory(data, worldReady, power, infiniteActive)
     return startStory(stage, diff, data, power, required, false)
 end
 
+-- ============================================================================
+-- AUTO REVIVE
+-- ============================================================================
 local function availableReviveTokens(data)
     if type(data) ~= "table" then return 0 end
     for _, key in ipairs({"reviveTokens", "revives", "revive"}) do
@@ -2050,16 +2347,16 @@ local function runAutoRevive(data)
     if WORKERS.Revive or clockNow() < RUNTIME.LastReviveAt then return end
     if not revivePromptVisible() then return end
 
-    local inSpecial = FARM_STATE.StoryRun ~= nil or FARM_STATE.RushRun ~= nil or FARM_STATE.WorldBossRun ~= nil
+    local inSpecial = FARM_STATE.StoryRun ~= nil or FARM_STATE.WorldBossRun ~= nil or RAID_STATE.InRaid == true
     local tokens = availableReviveTokens(data)
     local action = CONFIG.Revive.FallbackAction or "giveup"
-    if CONFIG.Revive.UseTokenInSpecialModes and inSpecial and tokens > 0 then
+    if CONFIG.Revive.UseTokenInSpecialModes and inSpecial and not RAID_STATE.InRaid and tokens > 0 then
         action = "token"
     end
 
     local started = launchWorker("Revive", function()
         return REMOTES.Revive:InvokeServer(action)
-    end, {Action = action, Tokens = tokens, InSpecial = inSpecial})
+    end, {Action = action, Tokens = tokens, InSpecial = inSpecial, WasInRaid = RAID_STATE.InRaid})
     if started then
         RUNTIME.LastReviveAt = clockNow() + CONFIG.Revive.RetryDelay
         STATE.LastAction = "Revive requested: " .. action
@@ -2077,7 +2374,7 @@ local function processReviveWorker()
             local pauseSec = tonumber(CONFIG.Story.FailPauseSeconds) or 600
             local retryAt = clockNow() + pauseSec
             local wasInStory = FARM_STATE.StoryRun ~= nil or getStoryInProgress() == true
-            local wasInRush = FARM_STATE.RushRun ~= nil or getBossRushInProgress() == true
+            local wasInRaid = (worker.Meta and worker.Meta.WasInRaid == true) or RAID_STATE.InRaid == true
 
             if FARM_STATE.StoryRun then
                 local stg = FARM_STATE.StoryRun.Stage
@@ -2094,16 +2391,13 @@ local function processReviveWorker()
             end
 
             FARM_STATE.StoryRun = nil
-            FARM_STATE.RushRun = nil
             FARM_STATE.WorldBossRun = nil
 
             if wasInStory and REMOTES.Story then
                 exitStoryToInfiniteLobby("revive_giveup", {Reason = "revive_giveup"})
             end
-            if wasInRush and REMOTES.Rush and not WORKERS.BossRushLeave then
-                launchWorker("BossRushLeave", function()
-                    return REMOTES.Rush:InvokeServer("leave")
-                end, {Reason = "revive_giveup"})
+            if wasInRaid then
+                triggerRaidFailureCooldown(RAID_STATE.ActiveDiff, "revive_giveup")
             end
         end
     else
@@ -2111,6 +2405,9 @@ local function processReviveWorker()
     end
 end
 
+-- ============================================================================
+-- AUTO GEAR & SALVAGE
+-- ============================================================================
 local function copyDataWithEquip(data)
     local copy = table.clone(data)
     copy.equip = {}
@@ -2138,8 +2435,8 @@ local function gearRarity(gearData)
     if type(gearData) ~= "table" then return 0 end
     local r = tonumber(gearData.r or gearData.rarity or gearData.rank)
     if r then return r end
-    local gearMod = MODULES.Gear
-    local tplId = gearData.id or gearData.tpl or gearData.template
+    local gearMod = MODULES.Gear or MODULES.Equip
+    local tplId = gearData.id or gearData.tpl or gearData.template or gearData.t
     if gearMod and type(gearMod.Defs) == "table" and tplId and type(gearMod.Defs[tplId]) == "table" then
         return tonumber(gearMod.Defs[tplId].r or gearMod.Defs[tplId].rarity) or 0
     end
@@ -2345,6 +2642,9 @@ local function processSalvageWorker()
     end
 end
 
+-- ============================================================================
+-- AUTO LEVELING
+-- ============================================================================
 local function runAutoLevel(data, targetTeam)
     if not CONFIG.Leveling.Enabled or not REMOTES.Level or not MODULES.Balance then return false end
     if WORKERS.Scroll or clockNow() < (FARM_STATE.LevelRetryAt or 0) then return false end
@@ -2779,36 +3079,28 @@ local function processEvolveWorker(data)
 end
 
 -- ============================================================================
--- KITCHEN / RAMEN
+-- KITCHEN / RAMEN (STRICTLY DRAGON BUN & CELESTIAL SHAVED ICE ONLY)
 -- ============================================================================
 local function findBestRamenPlan(data)
     local ramenMod = MODULES.Ramen
     local defs = ramenMod and (ramenMod.Defs or ramenMod.Recipes or ramenMod.Bowls or ramenMod.Dishes or ramenMod.Menu) or nil
     local foodBag = type(data.foods) == "table" and data.foods or {}
     local ingBag = type(data.ingr) == "table" and data.ingr or {}
+    local allowed = CONFIG.Ramen.AllowedDishes or {"dragonbun", "shavedice"}
 
-    local bestOwnedId, bestOwnedScore = nil, -1
-    for recipeId, qtyVal in pairs(foodBag) do
-        local qty = readMapCount(qtyVal) or 0
-        if type(recipeId) == "string" and qty >= 1 then
-            local info = type(defs) == "table" and defs[recipeId] or nil
-            local score = type(info) == "table"
-                and ((tonumber(info.r or info.rarity or info.tier) or 1) * 100 + (tonumber(info.mult or info.bonus or info.dur) or 1))
-                or 50
-            if score > bestOwnedScore then
-                bestOwnedScore = score
-                bestOwnedId = recipeId
-            end
+    -- 1. If we already have dragonbun or shavedice in foods bag, eat it first
+    for _, recipeId in ipairs(allowed) do
+        local qty = readMapCount(foodBag[recipeId]) or 0
+        if qty >= 1 then
+            return {Mode = "eat", RecipeId = recipeId}
         end
     end
-    if bestOwnedId then
-        return {Mode = "eat", RecipeId = bestOwnedId}
-    end
 
-    if CONFIG.Ramen.AutoCraft and type(defs) == "table" then
-        local bestCraftId, bestCraftScore = nil, -1
-        for recipeId, info in pairs(defs) do
-            if type(recipeId) == "string" and type(info) == "table" then
+    -- 2. Otherwise cook 1 dragonbun or shavedice using Ramen:InvokeServer("cook", recipeId, 1) and eat it
+    if CONFIG.Ramen.AutoCraft then
+        for _, recipeId in ipairs(allowed) do
+            local info = type(defs) == "table" and defs[recipeId] or nil
+            if type(info) == "table" then
                 local gemCost = tonumber(info.gems or info.gemCost) or 0
                 local reqTable = info.cost or info.ingredients or info.req or info.recipe
                 if gemCost <= 0 and type(reqTable) == "table" then
@@ -2822,18 +3114,13 @@ local function findBestRamenPlan(data)
                         end
                     end
                     if canCraft then
-                        local score = (tonumber(info.r or info.rarity or info.tier) or 1) * 100
-                            + (tonumber(info.mult or info.bonus or info.dur) or 1)
-                        if score > bestCraftScore then
-                            bestCraftScore = score
-                            bestCraftId = recipeId
-                        end
+                        return {Mode = "craft_and_eat", RecipeId = recipeId}
                     end
                 end
+            else
+                -- If Ramen module defs are not exposed, let the server validate ingredients on "cook"
+                return {Mode = "craft_and_eat", RecipeId = recipeId}
             end
-        end
-        if bestCraftId then
-            return {Mode = "craft_and_eat", RecipeId = bestCraftId}
         end
     end
 
@@ -2841,38 +3128,45 @@ local function findBestRamenPlan(data)
 end
 
 local function invokeRamenCraftAndEat(plan)
-    local recipeId = plan.RecipeId
-    if plan.Mode == "craft_and_eat" then
-        for _, act in ipairs({"cook", "craft", "make", "brew"}) do
-            local ok, res = pcall(function()
+    local allowed = CONFIG.Ramen.AllowedDishes or {"dragonbun", "shavedice"}
+    local candidates = {plan.RecipeId}
+    for _, dish in ipairs(allowed) do
+        if dish ~= plan.RecipeId then
+            candidates[#candidates + 1] = dish
+        end
+    end
+
+    local lastRes = {ok = false}
+    for _, recipeId in ipairs(candidates) do
+        if plan.Mode == "craft_and_eat" then
+            pcall(function()
+                REMOTES.Ramen:InvokeServer("cook", recipeId, 1)
+            end)
+            task.wait(0.25)
+        end
+
+        local ok, res = pcall(function()
+            return REMOTES.Ramen:InvokeServer("eat", recipeId, false)
+        end)
+        if ok and res ~= false and (type(res) ~= "table" or res.ok ~= false) then
+            return type(res) == "table" and res or {ok = true}, recipeId
+        end
+
+        local eatActions = RAMEN_ACTION_CACHE and {RAMEN_ACTION_CACHE} or {"eat", "use", "consume", "feed"}
+        lastRes = ok and res or {ok = false, msg = tostring(res)}
+        for _, act in ipairs(eatActions) do
+            local ok2, res2 = pcall(function()
                 return REMOTES.Ramen:InvokeServer(act, recipeId, 1)
             end)
-            if ok and type(res) == "table" and res.ok == true then
-                break
+            lastRes = ok2 and res2 or {ok = false, msg = tostring(res2)}
+            if ok2 and type(res2) == "table" and res2.ok == true then
+                RAMEN_ACTION_CACHE = act
+                return res2, recipeId
             end
         end
     end
 
-    local ok, res = pcall(function()
-        return REMOTES.Ramen:InvokeServer("eat", recipeId, false)
-    end)
-    if ok and type(res) == "table" and res.ok == true then
-        return res
-    end
-
-    local eatActions = RAMEN_ACTION_CACHE and {RAMEN_ACTION_CACHE} or {"eat", "use", "consume", "feed"}
-    local lastRes = ok and res or {ok = false, msg = tostring(res)}
-    for _, act in ipairs(eatActions) do
-        local ok2, res2 = pcall(function()
-            return REMOTES.Ramen:InvokeServer(act, recipeId, 1)
-        end)
-        lastRes = ok2 and res2 or {ok = false, msg = tostring(res2)}
-        if ok2 and type(res2) == "table" and res2.ok == true then
-            RAMEN_ACTION_CACHE = act
-            return res2
-        end
-    end
-    return lastRes
+    return lastRes, plan.RecipeId
 end
 
 local function runAutoRamen(data)
@@ -2900,7 +3194,11 @@ local function runAutoRamen(data)
     end
 
     local started = launchWorker("Ramen", function()
-        return invokeRamenCraftAndEat(plan)
+        local res, usedDish = invokeRamenCraftAndEat(plan)
+        if type(res) == "table" then
+            res._usedDish = usedDish
+        end
+        return res
     end, plan)
     if started then
         RUNTIME.LastRamenAt = clockNow() + CONFIG.Ramen.RetryDelay
@@ -2914,11 +3212,11 @@ local function processRamenWorker()
     local worker = completedWorker("Ramen")
     if not worker then return end
     local response = worker.Result
-    local recipe = worker.Meta and worker.Meta.RecipeId or "meal"
+    local recipe = (type(response) == "table" and response._usedDish) or (worker.Meta and worker.Meta.RecipeId) or "meal"
     if worker.Ok and type(response) == "table" and response.ok == true then
         STATE.LastRamen = "active (" .. safeText(recipe) .. ")"
     else
-        STATE.LastRamen = "skipped / no food"
+        STATE.LastRamen = "skipped / missing ingredients"
         RUNTIME.LastRamenAt = clockNow() + CONFIG.Ramen.RetryDelay * 2
     end
 end
@@ -3213,6 +3511,9 @@ local function processPetWorker()
     end
 end
 
+-- ============================================================================
+-- AUCTION CLAIM
+-- ============================================================================
 local function runAutoAuction()
     if not CONFIG.Auction.AutoClaim or not REMOTES.Auction then return false end
     if WORKERS.Auction or clockNow() < RUNTIME.LastAuctionAt then return false end
@@ -3238,9 +3539,62 @@ local function processAuctionWorker()
     end
 end
 
+-- ============================================================================
+-- INITIALIZATION & MAIN SCHEDULER
+-- ============================================================================
+local function initialize()
+    if RUNTIME.Initialized then
+        refreshOptionalModules()
+        refreshOptionalRemotes()
+        attachRaidListeners()
+        return true
+    end
+    if not game:IsLoaded() then return false end
+
+    setupAntiAfk()
+
+    local client = getChild(ReplicatedStorage, "Client")
+    local shared = getChild(ReplicatedStorage, "Shared")
+    if not client or not shared then
+        setError("Initialization waiting: ReplicatedStorage.Client/Shared not ready")
+        return false
+    end
+
+    local ui, uiErr = requireModule(client, "UI")
+    if not ui then setError("Summon initialization: " .. safeText(uiErr)); return false end
+    MODULES.UI = ui
+
+    local defs, defsErr = requireModule(shared, "Defs")
+    if not defs then setError("Summon initialization: " .. safeText(defsErr)); return false end
+    MODULES.Defs = defs
+
+    local roll = findRemote("Roll", "RemoteFunction")
+    if not roll then
+        setError("Required summon remote unavailable: ReplicatedStorage.Remotes.Roll (RemoteFunction)")
+        return false
+    end
+    REMOTES.Roll = roll
+
+    local ok, data = pcall(function() return MODULES.UI.Data() end)
+    if not ok or type(data) ~= "table" or tonumber(data.gems) == nil then
+        setError("UI.Data() or Gems field is not ready; summon core will retry")
+        return false
+    end
+
+    RUNTIME.Initialized = true
+    STATE.LastAction = "Summon core initialized"
+    STATE.SummonDecision = "Ready; selecting the largest affordable Standard pull"
+    clearError()
+
+    startOptionalModules(client, shared)
+    refreshOptionalRemotes()
+    attachRaidListeners()
+    return true
+end
+
 local function processFarmWorkers(data)
+    processRaidWorkers()
     processWorldBossWorkers()
-    processBossRushWorkers()
     processStoryWorkers()
     processScrollWorker()
     processGearWorker()
@@ -3286,9 +3640,7 @@ local function runFarmScheduler(data, teamConfirmed, tutorialActive)
 
     local rawWorldReady = getWorldReady()
     local power = getTeamPower(data)
-
     local storyInProgress = getStoryInProgress()
-    local rushInProgress = getBossRushInProgress()
 
     if storyInProgress == true and not FARM_STATE.StoryRun then
         if FARM_STATE.StoryLeavePending or (FARM_STATE.StoryFail and clockNow() < (FARM_STATE.StoryFail.RetryAt or 0) and FARM_STATE.StoryFail.FarmDisabled) then
@@ -3317,24 +3669,17 @@ local function runFarmScheduler(data, teamConfirmed, tutorialActive)
         end
     end
 
-    if rushInProgress == true and not FARM_STATE.RushRun and CONFIG.BossRush.Enabled then
-        FARM_STATE.RushRun = {
-            StartedAt = clockNow(),
-            PowerAtStart = power,
-        }
-    end
-
     local specialActive = FARM_STATE.StoryRun ~= nil
         or FARM_STATE.StoryLeavePending == true
-        or FARM_STATE.RushRun ~= nil
         or FARM_STATE.WorldBossRun ~= nil
+        or RAID_STATE.InRaid == true
+        or RAID_STATE.InLobby == true
         or WORKERS.StoryStart ~= nil
         or WORKERS.StoryLeave ~= nil
-        or WORKERS.BossRushStart ~= nil
-        or WORKERS.BossRushLeave ~= nil
         or WORKERS.WorldBossFight ~= nil
+        or WORKERS.RaidStart ~= nil
+        or WORKERS.RaidLeave ~= nil
         or storyInProgress == true
-        or rushInProgress == true
 
     local worldReady = rawWorldReady
     if worldReady == nil then
@@ -3349,8 +3694,9 @@ local function runFarmScheduler(data, teamConfirmed, tutorialActive)
 
     local infiniteActive = worldReady == false and not specialActive
 
+    -- Priority: Raid (rb_twin) > World Boss > Story > Infinite Lobby
+    if runAutoRaid(data, worldReady, power, infiniteActive) then return end
     if runWorldBoss(worldReady, infiniteActive) then return end
-    if runBossRush() then return end
     if runStory(data, worldReady, power, infiniteActive) then return end
 
     ensureInfiniteLobby()
@@ -3391,7 +3737,9 @@ local function runCycle()
 
     if not tutorialActive then
         runStarUpgrade(data, targetTeam)
-        runStaggeredMaintenance(data, targetTeam)
+        if not RAID_STATE.InRaid then
+            runStaggeredMaintenance(data, targetTeam)
+        end
     end
 
     runSummon(data, tutorialActive)
@@ -3431,6 +3779,11 @@ local function stop()
     RUNTIME.Running = false
     STATE.Running = false
     RUNTIME.RunToken = RUNTIME.RunToken + 1
+    for i = #CONNECTIONS, 1, -1 do
+        pcall(function() CONNECTIONS[i]:Disconnect() end)
+        CONNECTIONS[i] = nil
+    end
+    RAID_STATE.ListenersAttached = false
     STATE.LastAction = "Stopped"
 end
 
@@ -3471,10 +3824,10 @@ local function status()
         DelayedSummonResponses = #ORPHANED_SUMMONS,
         LastClaim = STATE.LastClaim,
         LastCode = STATE.LastCode,
-        LastWebhook = STATE.LastWebhook,
-        WebhookConfigured = type(currentWebhookUrl()) == "string"
-            and currentWebhookUrl() ~= ""
-            and not string.find(currentWebhookUrl(), "REPLACE_WITH_", 1, true),
+        LastSummonWebhook = STATE.LastSummonWebhook,
+        LastDropWebhook = STATE.LastDropWebhook,
+        SummonWebhookConfigured = isValidWebhook(resolveSummonWebhookUrl()),
+        DropWebhookConfigured = isValidWebhook(resolveDropWebhookUrl()),
         LastRevive = STATE.LastRevive,
         LastGear = STATE.LastGear,
         LastCrest = STATE.LastCrest,
@@ -3484,7 +3837,7 @@ local function status()
         LastAuction = STATE.LastAuction,
         LastError = STATE.LastError,
         LogEntries = 0,
-        BossRush = "disabled",
+        Raid = STATE.LastRaid,
         Story = FARM_STATE.StoryLeavePending and "exiting_to_infinite_lobby"
             or (FARM_STATE.StoryRun and (FARM_STATE.StoryRun.IsRepeatFarm and ("repeat_farming_stage_" .. tostring(FARM_STATE.StoryRun.Stage)) or "in_progress"))
             or (FARM_STATE.StoryFail and ("infinite_lobby_cooldown (" .. tostring(storyPauseLeft) .. "s)") or "monitoring"),
