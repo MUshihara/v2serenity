@@ -1,9 +1,17 @@
 --[[
     ROLL BRAWL / ANIME PIXEL LEGENDS - UNIFIED HEADLESS FARM
-    Version: 4.0-FINAL (Raid rb_twin > Story <30k [20m defeat CD] > Infinite Lobby, Burst Auto Reforge A/S/X Equipped Only, Strict 6★+ Team, Separate Webhooks)
+    Version: 4.3-FINAL
+      - Team: Always equips highest & best stars (6★ -> 5★ -> 4★ -> etc.)
+      - Summon: ALWAYS STANDARD (BannerId = nil), stops at 30k+ power
+      - Fixed resolveBannerCost scaling guard for x50 pulls
+      - Gear: Equips best available gear on ANY star hero
+      - Crest & Burst Auto-Reforge: STRICTLY 6★+ equipped heroes only
+      - Story: Gear-first + <30k, 10m (600s) cooldown on defeat/timeout before retrying
+      - Raid Progression: Siege Golem (rb_golem, 37k+) -> Twin Devils (rb_twin, 60k+)
+      - Defeat Fallback: losing on Nightmare/Abyss permanently drops that boss back to Normal
 ]]
 
-local VERSION = "4.0-FINAL"
+local VERSION = "4.3-FINAL"
 local GEN = (type(getgenv) == "function" and getgenv()) or _G
 
 if type(GEN.RollBrawlHeadless) == "table" and type(GEN.RollBrawlHeadless.Stop) == "function" then
@@ -15,7 +23,6 @@ local CONFIG = {
     LoopDelay = 4.5,
     AntiAFK = true,
 
-    -- Logging & dumping disabled by default for quiet endless runs across all accounts
     Log = {
         Enabled = false,
         Console = false,
@@ -28,17 +35,20 @@ local CONFIG = {
     },
 
     Farm = {
-        Mode = "RAID(rb_twin) > STORY(<30K) > INFINITE_LOBBY",
+        Mode = "GEAR_CHECK(STORY) > RAID(rb_golem 37k+ / rb_twin 60k+) > STORY(<30K) > INFINITE",
         ResumeInfiniteIfPaused = true,
     },
 
     Raid = {
         Enabled = true,
-        Boss = "rb_twin",
+        Boss = "rb_twin",           -- Default / fallback display
+        GolemBoss = "rb_golem",     -- Siege Golem (Rec: 37k / 86k / 168k)
+        TwinBoss = "rb_twin",       -- Twin Devils (Rec: 57k / 132k / 258k)
+        SwitchToTwinPower = 60000,  -- Move from Siege Golem to Twin Devils at 60k+ power
         MaxDifficulty = 3,          -- 1 = Normal, 2 = Nightmare, 3 = Abyss
-        PowerBuffer = 1.00,         -- Match exact UI recommended power (1.00 = no artificial inflation)
-        RecheckSeconds = 300,       -- 5 minutes recheck if account power is still below Difficulty 1
-        FailPauseSeconds = 600,     -- 10 minutes pause after defeat / giveup
+        PowerBuffer = 1.00,         -- Match exact UI recommended power
+        RecheckSeconds = 300,       -- 5m recheck if below Diff 1 power
+        FailPauseSeconds = 600,     -- 10m pause after defeat / giveup
         LoopDelay = 2.0,
         StartTimeout = 14.0,
         LobbyTimeout = 15.0,
@@ -46,13 +56,13 @@ local CONFIG = {
 
     Story = {
         Enabled = true,
-        StopAtPower = 30000,        -- At 30k+: stop Story & focus Raid / Infinite
+        StopAtPower = 30000,        -- At 30k+: stop Story unless a team hero still has no gear
         PowerSlack = 5000,
         MinBattleSeconds = 28.0,
         ResultGrace = 2.5,
         StartTimeout = 105,
         RetryDelay = 10,
-        FailPauseSeconds = 1200,    -- 20 minutes pause after defeat / giveup / timeout
+        FailPauseSeconds = 600,     -- 10m pause after defeat / giveup / timeout
         LeaveRetryDelay = 6,
     },
 
@@ -81,10 +91,11 @@ local CONFIG = {
 
     Reforge = {
         Enabled = true,
-        TargetGrades = { A = true, S = true, X = true }, -- Stop at A, S, or X
-        MinQuality = 0.70,                               -- A starts at 0.70 in Shared.Equip.Grades
-        EquippedOnly = true,                             -- Only reforge gear worn by active team
-        BurstRolls = 10,                                 -- Rolls per worker burst
+        TargetGrades = { A = true, S = true, X = true },
+        MinQuality = 0.70,
+        EquippedOnly = true,
+        MinHeroStars = 6,           -- STRICT: only reforge gear equipped on 6★+ heroes
+        BurstRolls = 10,
         RetryDelay = 1.5,
         OutOfOreDelay = 45,
     },
@@ -98,6 +109,7 @@ local CONFIG = {
 
     Crest = {
         Enabled = true,
+        MinHeroStars = 6,           -- STRICT: only roll/equip crests on 6★+ heroes
         OnlyMythicOrSecret = true,
         UpgradeMythicToSecret = true,
         FallbackMinRarity = 4,
@@ -155,7 +167,9 @@ local CONFIG = {
 
     Summon = {
         Enabled = true,
-        StandardOnly = true,
+        BannerId = nil,                 -- ALWAYS STANDARD (never limited banners)
+        FallbackToStandard = true,
+        StopAtPower = 30000,            -- Stop spending gems once team power reaches 30,000+
         SpendAllNormalGems = true,
         UseDailyFreePull = true,
         PullSizes = {50, 10},
@@ -231,8 +245,10 @@ local SESSION_PET_SLOTS, SESSION_PET_EQUIP_COOLDOWN, SESSION_LOCKED_PETS = {}, {
 
 local RAID_STATE = {
     InLobby = false, InRaid = false, LobbySince = 0, LastLobbyStartTry = 0, BusyUntil = 0,
-    LastEndTick = 0, CooldownUntil = 0, CooldownReason = nil, ActiveDiff = nil,
-    BlockedDiff = {}, TeamUnits = {}, ListenersAttached = false,
+    LastEndTick = 0, CooldownUntil = 0, CooldownReason = nil,
+    ActiveBoss = nil, ActiveDiff = nil,
+    BlockedDiff = {},        -- Per-boss blocked difficulties: BlockedDiff[bossKey][diff] = true
+    TeamUnits = {}, ListenersAttached = false,
 }
 
 local UI_CACHE = { NextScanAt = 0, Root = nil, InfinitePaused = nil, RevivePanel = nil }
@@ -511,7 +527,6 @@ end
 local function measureHeroCombatPower(data, key)
     local meta = MODULES.Meta
     local dpsScore = 0
-
     if meta and type(meta.FighterStats) == "function" then
         local ok, stats = pcall(meta.FighterStats, data, key)
         if ok and type(stats) == "table" then
@@ -530,7 +545,6 @@ local function measureHeroCombatPower(data, key)
             dpsScore = atk * atkRate * sp * critFactor * (1 + ultBudget * 0.15)
         end
     end
-
     if meta and type(meta.TeamPower) == "function" then
         local sim = table.clone(data)
         sim.team = { key }
@@ -540,16 +554,16 @@ local function measureHeroCombatPower(data, key)
             return math.max(dpsScore, numPwr)
         end
     end
-
     return dpsScore
 end
 
+-- Always equips the highest & best stars available (6★+ > 5★ > 4★ > 3★...)
 local function buildTopTeam(data)
     if not MODULES.Meta then return nil, {} end
     local candidates = {}
     for _, key in ipairs(collectHeroKeys(data)) do
         local stars = getStarRank(key, data)
-        if stars >= 6 then -- strictly 6★+ only; never equip 5★
+        if stars > 0 then
             local isEvo = (type(data.evo) == "table" and data.evo[key] == true) and 1 or 0
             candidates[#candidates + 1] = {
                 Key = key,
@@ -573,24 +587,15 @@ local function buildTopTeam(data)
     slots = math.max(1, math.min(CONFIG.Team.Slots, math.floor(slots)))
     if #candidates == 0 then return nil, candidates end
 
-    -- Lock strictly by (Stars, Evo) tier so lower-star heroes NEVER bump higher-star heroes
-    local team = {}
-    local used = {}
-    local meta = MODULES.Meta
-
+    local team, used, meta = {}, {}, MODULES.Meta
     while #team < math.min(slots, #candidates) do
         local bestTierIdx = nil
         for i = 1, #candidates do
-            if not used[i] then
-                bestTierIdx = i
-                break
-            end
+            if not used[i] then bestTierIdx = i; break end
         end
         if not bestTierIdx then break end
 
-        local tierStars = candidates[bestTierIdx].Stars
-        local tierEvo = candidates[bestTierIdx].Evo
-
+        local tierStars, tierEvo = candidates[bestTierIdx].Stars, candidates[bestTierIdx].Evo
         local tierPool = {}
         for i = 1, #candidates do
             if not used[i] and candidates[i].Stars == tierStars and candidates[i].Evo == tierEvo then
@@ -646,7 +651,6 @@ local function runTeam(data)
         STATE.LastAction = "Team update requested"
         STATE.LastTeam = target
         RAID_STATE.CooldownUntil = 0
-        table.clear(RAID_STATE.BlockedDiff)
     end
     return false
 end
@@ -696,6 +700,33 @@ local function completedWorker(name)
     if not worker or not worker.Done then return nil end
     WORKERS[name] = nil
     return worker
+end
+
+-- ============================================================================
+-- GEAR COVERAGE CHECK (ALL 4 TEAM HEROES MUST HAVE AT LEAST 1 GEAR)
+-- ============================================================================
+local function teamNeedsGear(data, targetTeam)
+    local teamList = (type(data.team) == "table" and #data.team > 0) and data.team or targetTeam
+    if type(teamList) ~= "table" or #teamList == 0 then return false, 0, 0 end
+    local equip = type(data.equip) == "table" and data.equip or {}
+    local gear = type(data.gear) == "table" and data.gear or {}
+    local equippedHeroes = 0
+    local total = math.min(#teamList, CONFIG.Team.Slots or 4)
+    for i = 1, total do
+        local hero = teamList[i]
+        local slots = equip[hero]
+        local hasAny = false
+        if type(slots) == "table" then
+            for _, gid in pairs(slots) do
+                if type(gid) == "string" and gid ~= "" and gear[gid] ~= nil then
+                    hasAny = true
+                    break
+                end
+            end
+        end
+        if hasAny then equippedHeroes = equippedHeroes + 1 end
+    end
+    return equippedHeroes < total, equippedHeroes, total
 end
 
 -- ============================================================================
@@ -754,7 +785,6 @@ local function postWebhookTo(webhookUrl, payloadTable, stateKey)
         STATE[stateKey] = "request_error"
         return false
     end
-
     local ok = pcall(function()
         HttpService:PostAsync(webhookUrl, body, Enum.HttpContentType.ApplicationJson)
     end)
@@ -801,7 +831,7 @@ local function classifyRareRaidDrop(itemKey)
     local def = type(defs) == "table" and defs[itemKey] or nil
     local displayName = (type(def) == "table" and type(def.name) == "string" and def.name) or itemKey
 
-    if itemKey == "eq_tw_scythe" then return "SECRET DROP", displayName end
+    if itemKey == "eq_tw_scythe" or itemKey == "eq_gl_staff" then return "SECRET DROP", displayName end
     if type(raidMod) == "table" and type(raidMod.SecretPiece) == "table" then
         for _, secretKey in pairs(raidMod.SecretPiece) do
             if secretKey == itemKey then return "SECRET DROP", displayName end
@@ -837,7 +867,7 @@ local function notifyRareRaidDrop(itemKey, bossKey, diff)
 
     local raidMod = MODULES.SharedRaid
     local bossName = (type(raidMod) == "table" and type(raidMod.Bosses) == "table" and type(raidMod.Bosses[bossKey]) == "table" and raidMod.Bosses[bossKey].name)
-        or tostring(bossKey or CONFIG.Raid.Boss)
+        or tostring(bossKey or RAID_STATE.ActiveBoss or CONFIG.Raid.Boss)
     local diffLabel = DIFF_NAMES[diff] or tostring(diff or "?")
     local icon = (dropTag == "SECRET DROP") and "👑" or "✨"
     local message = string.format(
@@ -862,7 +892,7 @@ local function scanTableForRareDrops(tbl, bossKey, diff, seen)
 end
 
 -- ============================================================================
--- SUMMON & TUTORIAL LOGIC
+-- SUMMON & TUTORIAL LOGIC (ALWAYS STANDARD, STOPS AT 30K+ POWER)
 -- ============================================================================
 local function heroKeyFromResult(item)
     if type(item) == "string" then
@@ -946,7 +976,7 @@ local function processOrphanedSummons(data)
             if worker.Ok and type(response) == "table" and response.ok == true then
                 local results = type(response.results) == "table" and response.results or {}
                 local found = highStarsFromResults(results, getData() or data)
-                if #found > 0 then notifyHighStars(found, "Delayed Standard summon response") end
+                if #found > 0 then notifyHighStars(found, "Delayed summon response") end
                 STATE.LastSummon = "delayed response later confirmed " .. tostring(#results) .. " result(s)"
             end
             table.remove(ORPHANED_SUMMONS, index)
@@ -954,35 +984,66 @@ local function processOrphanedSummons(data)
     end
 end
 
-local function startSummon(count, isFree, featured, tierId, cost, data)
+local function startSummon(count, bannerId, isFree, featured, tierId, cost, data)
     local paidFlag = isFree and "free" or nil
     local startedAt = clockNow()
+    local label = bannerId and ("Banner " .. bannerId) or "Standard"
     local meta = {
-        Count = count, IsFree = isFree, Cost = cost or 0,
+        Count = count, BannerId = bannerId, IsFree = isFree, Cost = cost or 0,
         GemsBefore = tonumber(data and data.gems),
         InventoryBefore = summonInventoryFingerprint(data or {}),
         HighStarSnapshot = ownedHeroStarSnapshot(data or {}),
         StartedAt = startedAt, LastWatchAt = startedAt, TimedOut = false,
     }
     local started = launchWorker("Summon", function()
-        local rollTierId = not isFree and tierId or nil
-        return REMOTES.Roll:InvokeServer(count, nil, paidFlag, featured, rollTierId)
+        local rollTierId = (not isFree and not bannerId) and tierId or nil
+        return REMOTES.Roll:InvokeServer(count, bannerId, paidFlag, featured, rollTierId)
     end, meta)
     if not started then return end
     RUNTIME.LastSummonAt = startedAt + CONFIG.Summon.RetryAfterSuccess
-    STATE.LastAction = isFree and "Daily free Standard summon requested" or "Standard summon requested"
-    STATE.LastSummon = "request in flight"
+    STATE.LastAction = isFree and ("Daily free " .. label .. " summon requested") or (label .. " x" .. tostring(count) .. " summon requested")
+    STATE.LastSummon = "request in flight (" .. label .. ")"
 end
 
-local function resolveStandardPullCost(data, count, tier)
-    local costFn = MODULES.Defs and MODULES.Defs.SummonCost
-    if type(costFn) == "function" then
-        local ok, value = pcall(costFn, data, count, nil, tier)
+local function resolveBannerCost(data, count, bannerId, tier)
+    local defs = MODULES.Defs
+    if bannerId then
+        local bObj = defs and type(defs.BannerById) == "table" and defs.BannerById[bannerId] or nil
+        if type(bObj) == "table" and tonumber(bObj.rollCost) then
+            local per10 = tonumber(bObj.rollCost)
+            return math.ceil((count / 10) * per10), "BannerById.rollCost"
+        end
+        local base = tonumber(CONFIG.Summon.StandardGemCostPerPullFallback) or 100
+        return count * base, "banner_scaled_fallback"
+    end
+    if defs and type(defs.SummonCost) == "function" then
+        local ok, value = pcall(defs.SummonCost, data, count, nil, tier)
         local cost = ok and tonumber(value) or nil
-        if cost and cost > 0 then return cost, "Defs.SummonCost" end
+        if cost and cost > 0 then
+            -- Sanity guard: if Defs.SummonCost returns a flat x10 price for x50, scale it properly
+            if count > 10 and cost < count * 50 then
+                cost = math.ceil((count / 10) * cost)
+            end
+            return cost, "Defs.SummonCost(standard)"
+        end
     end
     local fallback = tonumber(CONFIG.Summon.StandardGemCostPerPullFallback) or 100
-    return count * fallback, "observed_standard_price_fallback"
+    return count * fallback, "fallback"
+end
+
+local function isBannerAvailable(bannerId)
+    if not bannerId then return false end
+    local defs = MODULES.Defs
+    if not defs or type(defs.BannerById) ~= "table" or type(defs.BannerById[bannerId]) ~= "table" then return false end
+    if defs.BannerById[bannerId].disabled == true then return false end
+    if type(defs.BannerLive) == "function" then
+        local banner = MODULES.BannerUI or {}
+        local nowOk, nowTs = false, os.time()
+        if type(banner.Now) == "function" then nowOk, nowTs = pcall(banner.Now) end
+        local ok, live = pcall(defs.BannerLive, bannerId, nowOk and nowTs or os.time())
+        if ok and type(live) == "boolean" then return live end
+    end
+    return true
 end
 
 local function tutorialIsActive(data)
@@ -1072,9 +1133,30 @@ local function runTutorial(data)
     return true
 end
 
+local function getTeamPower(data)
+    local meta = MODULES.Meta
+    if meta and type(meta.TeamPower) == "function" then
+        local ok, value = pcall(meta.TeamPower, data)
+        if ok and tonumber(value) and tonumber(value) > 0 then return tonumber(value) end
+    end
+    if LocalPlayer then
+        local attr = tonumber(LocalPlayer:GetAttribute("Power"))
+        if attr and attr > 0 then return attr end
+    end
+    return nil
+end
+
 local function runSummon(data, tutorialActive)
     if tutorialActive then STATE.SummonDecision = "Waiting for tutorial completion"; return end
     if not CONFIG.Summon.Enabled then STATE.SummonDecision = "Disabled"; return end
+
+    -- Stop summoning once team power reaches 30,000+
+    local power = getTeamPower(data)
+    if CONFIG.Summon.StopAtPower and power and power >= CONFIG.Summon.StopAtPower then
+        STATE.SummonDecision = "Stopped (team power " .. tostring(math.floor(power)) .. " >= " .. tostring(CONFIG.Summon.StopAtPower) .. ")"
+        return
+    end
+
     if WORKERS.Summon then return end
     if clockNow() < RUNTIME.LastSummonAt then return end
 
@@ -1083,8 +1165,15 @@ local function runSummon(data, tutorialActive)
 
     local banner = MODULES.BannerUI or {}
     local defs = MODULES.Defs
+
+    -- Always use Standard summon (BannerId = nil)
+    local activeBannerId = nil
+    if CONFIG.Summon.BannerId and isBannerAvailable(CONFIG.Summon.BannerId) then
+        activeBannerId = CONFIG.Summon.BannerId
+    end
+
     local featured = nil
-    if type(banner.FeaturedNow) == "function" then
+    if not activeBannerId and type(banner.FeaturedNow) == "function" then
         local ok, value = pcall(banner.FeaturedNow)
         if ok and type(value) == "string" and type(defs.Chars) == "table" and defs.Chars[value] then featured = value end
     end
@@ -1094,7 +1183,7 @@ local function runSummon(data, tutorialActive)
         if nowOk then
             local freeOk, freeLeft = pcall(defs.FreeLeft, data, serverNow)
             if freeOk and type(freeLeft) == "number" and freeLeft <= 0 then
-                startSummon(10, true, featured, nil, 0, data)
+                startSummon(10, activeBannerId, true, featured, nil, 0, data)
                 return
             end
         end
@@ -1119,7 +1208,7 @@ local function runSummon(data, tutorialActive)
 
     local selectedCount, selectedCost, selectedCostSource, cheapestCost = nil, nil, nil, nil
     for _, count in ipairs(sizes) do
-        local cost, source = resolveStandardPullCost(data, count, tier)
+        local cost, source = resolveBannerCost(data, count, activeBannerId, tier)
         if cost and cost > 0 then
             if not cheapestCost or cost < cheapestCost then cheapestCost = cost end
             if gems >= cost then selectedCount, selectedCost, selectedCostSource = count, cost, source; break end
@@ -1128,14 +1217,14 @@ local function runSummon(data, tutorialActive)
 
     if not selectedCount then
         STATE.SelectedPullSize, STATE.SelectedPullCost = nil, cheapestCost
-        STATE.SummonDecision = "Saving Gems for batch pull: have=" .. tostring(gems) .. ", need=" .. tostring(cheapestCost or "unavailable")
+        STATE.SummonDecision = "Saving Gems (" .. tostring(activeBannerId or "standard") .. "): have=" .. tostring(gems) .. ", need=" .. tostring(cheapestCost or "unavailable")
         RUNTIME.LastSummonAt = clockNow() + CONFIG.Summon.RetryWhenShort
         return
     end
 
     STATE.SelectedPullSize, STATE.SelectedPullCost = selectedCount, selectedCost
-    STATE.SummonDecision = "Selected Standard x" .. tostring(selectedCount) .. " (" .. tostring(selectedCost) .. " Gems via " .. tostring(selectedCostSource) .. ")"
-    startSummon(selectedCount, false, featured, tierId, selectedCost, data)
+    STATE.SummonDecision = "Selected " .. tostring(activeBannerId or "standard") .. " x" .. tostring(selectedCount) .. " (" .. tostring(selectedCost) .. " Gems via " .. tostring(selectedCostSource) .. ")"
+    startSummon(selectedCount, activeBannerId, false, featured, tierId, selectedCost, data)
 end
 
 local function processSummonWorker(data)
@@ -1147,7 +1236,7 @@ local function processSummonWorker(data)
             meta.LastWatchAt = clockNow()
             if summonInventoryFingerprint(data) ~= meta.InventoryBefore then
                 local newHighStars = newlyOwnedHighStars(meta.HighStarSnapshot, getData() or data)
-                if #newHighStars > 0 then notifyHighStars(newHighStars, "Standard summon (updated before response)") end
+                if #newHighStars > 0 then notifyHighStars(newHighStars, (meta.BannerId or "Standard") .. " summon (updated before response)") end
                 detachSummonWorker(active, "summon effect observed; releasing delayed response", CONFIG.Summon.RetryAfterSuccess)
             elseif age >= CONFIG.Summon.AmbiguousGrace then
                 detachSummonWorker(active, "unresolved summon released after 20s grace; retrying", CONFIG.Summon.RetryAfterAmbiguous)
@@ -1159,9 +1248,13 @@ local function processSummonWorker(data)
     local worker = completedWorker("Summon")
     if not worker then return end
     local response = worker.Result
+    local bLabel = (worker.Meta and worker.Meta.BannerId) or "Standard"
     if not worker.Ok or type(response) ~= "table" or response.ok ~= true then
-        STATE.LastSummon = worker.Ok and ("rejected: " .. safeText(type(response) == "table" and response.msg or "invalid")) or ("error: " .. safeText(response))
-        RUNTIME.LastSummonAt = clockNow() + CONFIG.Summon.RetryAfterFailure
+        local msg = type(response) == "table" and tostring(response.msg or "invalid") or safeText(response)
+        STATE.LastSummon = worker.Ok and ("rejected (" .. bLabel .. "): " .. msg) or ("error: " .. msg)
+        local retryDelay = string.find(string.lower(msg), "not enough gems", 1, true)
+            and CONFIG.Summon.RetryWhenShort or CONFIG.Summon.RetryAfterFailure
+        RUNTIME.LastSummonAt = clockNow() + retryDelay
         return
     end
 
@@ -1173,8 +1266,8 @@ local function processSummonWorker(data)
     for _, hero in ipairs(newlyOwnedHighStars(worker.Meta and worker.Meta.HighStarSnapshot, currentData)) do
         if not foundKeys[hero.Key] then foundKeys[hero.Key] = true; found[#found + 1] = hero end
     end
-    if #found > 0 then notifyHighStars(found, "Standard summon (" .. tostring(worker.Meta and worker.Meta.Count or #results) .. " pull)") end
-    STATE.LastSummon = "accepted " .. tostring(worker.Meta and worker.Meta.Count or #results) .. " pull(s)"
+    if #found > 0 then notifyHighStars(found, bLabel .. " summon (" .. tostring(worker.Meta and worker.Meta.Count or #results) .. " pull)") end
+    STATE.LastSummon = "accepted " .. bLabel .. " x" .. tostring(worker.Meta and worker.Meta.Count or #results)
     RUNTIME.LastSummonAt = clockNow() + CONFIG.Summon.RetryAfterSuccess
 end
 
@@ -1343,23 +1436,26 @@ local function getStoryInProgress()
     return value
 end
 
-local function getTeamPower(data)
-    local meta = MODULES.Meta
-    if meta and type(meta.TeamPower) == "function" then
-        local ok, value = pcall(meta.TeamPower, data)
-        if ok and tonumber(value) and tonumber(value) > 0 then return tonumber(value) end
+-- ============================================================================
+-- AUTO-RAID SYSTEM: SIEGE GOLEM (rb_golem, 37k+) -> TWIN DEVILS (rb_twin, 60k+)
+-- Defeat on Nightmare/Abyss permanently locks that boss to lower diff / Normal
+-- ============================================================================
+local function blockRaidDifficulty(bossKey, diff)
+    local b = tostring(bossKey or RAID_STATE.ActiveBoss or CONFIG.Raid.Boss)
+    local d = tonumber(diff)
+    if d and d > 1 then
+        RAID_STATE.BlockedDiff[b] = RAID_STATE.BlockedDiff[b] or {}
+        RAID_STATE.BlockedDiff[b][d] = true
     end
-    if LocalPlayer then
-        local attr = tonumber(LocalPlayer:GetAttribute("Power"))
-        if attr and attr > 0 then return attr end
-    end
-    return nil
 end
 
--- ============================================================================
--- AUTO-RAID SYSTEM (RB_TWIN ONLY)
--- ============================================================================
-local function triggerRaidFailureCooldown(failedDiff, reason)
+local function isRaidDifficultyBlocked(bossKey, diff)
+    local b = tostring(bossKey or "")
+    local map = RAID_STATE.BlockedDiff[b]
+    return type(map) == "table" and map[diff] == true
+end
+
+local function triggerRaidFailureCooldown(failedBoss, failedDiff, reason)
     RAID_STATE.InRaid = false
     RAID_STATE.InLobby = false
     RAID_STATE.BusyUntil = 0
@@ -1367,8 +1463,15 @@ local function triggerRaidFailureCooldown(failedDiff, reason)
     RAID_STATE.CooldownReason = reason or "defeat"
     RAID_STATE.LastEndTick = clockNow()
 
+    local b = failedBoss or RAID_STATE.ActiveBoss
     local d = tonumber(failedDiff) or RAID_STATE.ActiveDiff
-    if d and d > 1 then RAID_STATE.BlockedDiff[d] = true end
+    if b and d and d > 1 then
+        blockRaidDifficulty(b, d)
+        if b == CONFIG.Raid.TwinBoss and d == 2 then
+            blockRaidDifficulty(b, 3)
+        end
+    end
+    RAID_STATE.ActiveBoss = nil
     RAID_STATE.ActiveDiff = nil
 
     task.defer(function()
@@ -1385,7 +1488,6 @@ local function attachRaidListeners()
     if LocalPlayer then
         CONNECTIONS[#CONNECTIONS + 1] = LocalPlayer.AttributeChanged:Connect(function(attr)
             if attr == "Power" or attr == "Level" then
-                table.clear(RAID_STATE.BlockedDiff)
                 if RAID_STATE.CooldownReason == "below_diff1_recheck" then RAID_STATE.CooldownUntil = 0 end
             end
         end)
@@ -1399,7 +1501,8 @@ local function attachRaidListeners()
             if RAID_STATE.InLobby and not wasLobby then RAID_STATE.LobbySince = clockNow(); RAID_STATE.LastLobbyStartTry = 0 end
             if RAID_STATE.InRaid then RAID_STATE.BusyUntil = 0 end
         elseif action == "closed" then
-            RAID_STATE.InLobby = false; RAID_STATE.InRaid = false; RAID_STATE.BusyUntil = 0; RAID_STATE.ActiveDiff = nil
+            RAID_STATE.InLobby = false; RAID_STATE.InRaid = false; RAID_STATE.BusyUntil = 0
+            RAID_STATE.ActiveBoss = nil; RAID_STATE.ActiveDiff = nil
         end
     end)
 
@@ -1420,34 +1523,36 @@ local function attachRaidListeners()
                 RAID_STATE.TeamUnits[data.id].alive = false
                 local anyAlive = false
                 for _, u in pairs(RAID_STATE.TeamUnits) do if u.alive then anyAlive = true; break end end
-                if not anyAlive then triggerRaidFailureCooldown(RAID_STATE.ActiveDiff, "squad_wipe") end
+                if not anyAlive then triggerRaidFailureCooldown(RAID_STATE.ActiveBoss, RAID_STATE.ActiveDiff, "squad_wipe") end
             end
         elseif action == "raidend" and type(data) == "table" then
             RAID_STATE.InRaid = false; RAID_STATE.InLobby = false; RAID_STATE.BusyUntil = 0; RAID_STATE.LastEndTick = clockNow()
+            local finishedBoss = data.boss or RAID_STATE.ActiveBoss
             local finishedDiff = tonumber(data.diff) or RAID_STATE.ActiveDiff
+            RAID_STATE.ActiveBoss = nil
             RAID_STATE.ActiveDiff = nil
             if data.result == "win" then
-                STATE.LastRaid = "won diff " .. tostring(finishedDiff or "?")
-                scanTableForRareDrops(data, data.boss or CONFIG.Raid.Boss, finishedDiff)
+                STATE.LastRaid = "won " .. tostring(finishedBoss or "?") .. " diff " .. tostring(finishedDiff or "?")
+                scanTableForRareDrops(data, finishedBoss, finishedDiff)
                 task.delay(1.5, function() if REMOTES.Raid then pcall(function() REMOTES.Raid:InvokeServer("back") end) end end)
             else
-                triggerRaidFailureCooldown(finishedDiff, tostring(data.result or "defeat"))
+                triggerRaidFailureCooldown(finishedBoss, finishedDiff, tostring(data.result or "defeat"))
             end
         end
     end)
 
     if REMOTES.GiveReward and REMOTES.GiveReward:IsA("RemoteEvent") then
         CONNECTIONS[#CONNECTIONS + 1] = REMOTES.GiveReward.OnClientEvent:Connect(function(...)
-            scanTableForRareDrops({...}, CONFIG.Raid.Boss, RAID_STATE.ActiveDiff)
+            scanTableForRareDrops({...}, RAID_STATE.ActiveBoss or CONFIG.Raid.Boss, RAID_STATE.ActiveDiff)
         end)
     end
 end
 
-local function getRaidRequiredPower(diff)
+local function getRaidRequiredPower(bossKey, diff)
     local raidMod = MODULES.SharedRaid
     local buffer = tonumber(CONFIG.Raid.PowerBuffer) or 1.00
     if type(raidMod) == "table" and type(raidMod.Rec) == "function" then
-        local ok, val = pcall(raidMod.Rec, CONFIG.Raid.Boss, diff)
+        local ok, val = pcall(raidMod.Rec, bossKey, diff)
         if ok and type(val) == "number" and val > 0 then return val * buffer end
     end
     local info = type(raidMod) == "table" and type(raidMod.Diffs) == "table" and raidMod.Diffs[diff] or nil
@@ -1456,31 +1561,52 @@ local function getRaidRequiredPower(diff)
     return (tonumber(info.rec) or 0) * scale * buffer
 end
 
-local function getBestRaidDifficulty(data, power)
+local function chooseRaidTarget(data, power)
     local currentPower = tonumber(power) or (LocalPlayer and tonumber(LocalPlayer:GetAttribute("Power"))) or 0
-    if currentPower <= 0 then return nil, "loading_power" end
+    if currentPower <= 0 then return nil, nil, "loading_power" end
     local equippedCount = 0
     if type(data.team) == "table" then
         for i = 1, 4 do if type(data.team[i]) == "string" and data.team[i] ~= "" then equippedCount = equippedCount + 1 end end
     end
-    if equippedCount < 1 then return nil, "no_team" end
-    for diff = math.min(tonumber(CONFIG.Raid.MaxDifficulty) or 3, 3), 1, -1 do
-        if not RAID_STATE.BlockedDiff[diff] and currentPower >= getRaidRequiredPower(diff) then return diff, "ready" end
+    if equippedCount < 1 then return nil, nil, "no_team" end
+
+    if currentPower >= (tonumber(CONFIG.Raid.SwitchToTwinPower) or 60000) then
+        local twinKey = CONFIG.Raid.TwinBoss or "rb_twin"
+        for diff = math.min(tonumber(CONFIG.Raid.MaxDifficulty) or 3, 3), 1, -1 do
+            if not isRaidDifficultyBlocked(twinKey, diff) and currentPower >= getRaidRequiredPower(twinKey, diff) then
+                return twinKey, diff, "ready"
+            end
+        end
+        return twinKey, 1, "ready"
     end
-    return nil, "below_diff1"
+
+    local golemKey = CONFIG.Raid.GolemBoss or "rb_golem"
+    for diff = math.min(tonumber(CONFIG.Raid.MaxDifficulty) or 3, 3), 1, -1 do
+        if not isRaidDifficultyBlocked(golemKey, diff) and currentPower >= getRaidRequiredPower(golemKey, diff) then
+            return golemKey, diff, "ready"
+        end
+    end
+    return nil, nil, "below_golem_diff1"
 end
 
 local function processRaidWorkers()
     local startWorker = completedWorker("RaidStart")
     if not startWorker then return end
     local res = startWorker.Result
+    local bossKey = startWorker.Meta and startWorker.Meta.Boss or CONFIG.Raid.Boss
     local diff = startWorker.Meta and startWorker.Meta.Diff or 1
     if startWorker.Ok and res ~= false and (type(res) ~= "table" or res.ok ~= false) then
-        RAID_STATE.ActiveDiff = diff; STATE.LastRaid = "active diff " .. tostring(diff)
+        RAID_STATE.ActiveBoss = bossKey
+        RAID_STATE.ActiveDiff = diff
+        STATE.LastRaid = "active " .. tostring(bossKey) .. " diff " .. tostring(diff)
     else
         RAID_STATE.BusyUntil = clockNow() + 5
-        if diff > 1 then RAID_STATE.BlockedDiff[diff] = true; STATE.LastRaid = "diff " .. tostring(diff) .. " locked; stepping down"
-        else STATE.LastRaid = "create rejected (no energy/busy)" end
+        if diff > 1 then
+            blockRaidDifficulty(bossKey, diff)
+            STATE.LastRaid = tostring(bossKey) .. " diff " .. tostring(diff) .. " locked; stepping down"
+        else
+            STATE.LastRaid = "create rejected (" .. tostring(bossKey) .. ")"
+        end
     end
 end
 
@@ -1488,7 +1614,10 @@ local function runAutoRaid(data, worldReady, power, infiniteActive)
     if not CONFIG.Raid.Enabled or not REMOTES.Raid or not MODULES.SharedRaid then return false end
     attachRaidListeners()
     local now = clockNow()
-    if RAID_STATE.InRaid then STATE.LastRaid = "fighting diff " .. tostring(RAID_STATE.ActiveDiff or "?"); return true end
+    if RAID_STATE.InRaid then
+        STATE.LastRaid = "fighting " .. tostring(RAID_STATE.ActiveBoss or "?") .. " diff " .. tostring(RAID_STATE.ActiveDiff or "?")
+        return true
+    end
     if RAID_STATE.InLobby then
         local lobbyAge = now - (RAID_STATE.LobbySince or now)
         if lobbyAge > (tonumber(CONFIG.Raid.LobbyTimeout) or 15) then
@@ -1508,34 +1637,34 @@ local function runAutoRaid(data, worldReady, power, infiniteActive)
     if now < math.max((RAID_STATE.LastEndTick or 0) + (CONFIG.Raid.LoopDelay or 2.0), RAID_STATE.BusyUntil or 0) then return false end
     if worldReady ~= true and not infiniteActive then return false end
 
-    local diff, statusReason = getBestRaidDifficulty(data, power)
-    if not diff then
+    local bossKey, diff, statusReason = chooseRaidTarget(data, power)
+    if not bossKey or not diff then
         if statusReason == "loading_power" or statusReason == "no_team" then
             STATE.LastRaid = "waiting for team/power (" .. tostring(statusReason) .. ")"
             return false
         end
         RAID_STATE.CooldownUntil = now + (tonumber(CONFIG.Raid.RecheckSeconds) or 300)
         RAID_STATE.CooldownReason = "below_diff1_recheck"
-        STATE.LastRaid = "below Diff 1 power; farming Story/Infinite & rechecking in 5m"
+        STATE.LastRaid = "below Siege Golem Diff 1 (37k); farming Story/Infinite"
         return false
     end
 
     RAID_STATE.BusyUntil = now + (tonumber(CONFIG.Raid.StartTimeout) or 14.0)
-    local bossKey = CONFIG.Raid.Boss
     if launchWorker("RaidStart", function()
         local res = REMOTES.Raid:InvokeServer("create", diff, bossKey)
         if res ~= false and (type(res) ~= "table" or res.ok ~= false) then task.wait(0.45); REMOTES.Raid:InvokeServer("start") end
         return res
     end, {Diff = diff, Boss = bossKey}) then
-        STATE.LastAction = "Starting Raid (" .. tostring(bossKey) .. " diff " .. tostring(diff) .. ")"
-        STATE.LastRaid = "starting diff " .. tostring(diff)
+        STATE.LastAction = "Starting Raid (" .. tostring(bossKey) .. " " .. tostring(DIFF_NAMES[diff] or diff) .. ")"
+        STATE.LastRaid = "starting " .. tostring(bossKey) .. " diff " .. tostring(diff)
         return true
     end
     return false
 end
 
 -- ============================================================================
--- AUTO STORY (< 30K POWER, 20 MIN DEFEAT COOLDOWN)
+-- AUTO STORY (RUNS IF <30K OR IF ANY OF THE 4 TEAM HEROES HAS NO GEAR YET)
+-- 10-minute (600s) cooldown on defeat/timeout before retrying recommended power
 -- ============================================================================
 local function getStoryProgress(data, diff, stage)
     local story = MODULES.SharedStory
@@ -1600,7 +1729,7 @@ local function processStoryWorkers()
             STATE.LastAction = "Story stage accepted: " .. tostring(startWorker.Meta.Stage)
         else
             local message = type(response) == "table" and response.msg or (startWorker.Ok and "request rejected" or safeText(response))
-            local pauseSec = tonumber(CONFIG.Story.FailPauseSeconds) or 1200
+            local pauseSec = tonumber(CONFIG.Story.FailPauseSeconds) or 600
             FARM_STATE.StoryRetryAt = clockNow() + pauseSec
             local lower = string.lower(tostring(message))
             if string.find(lower, "power", 1, true) or string.find(lower, "strong", 1, true) then
@@ -1626,10 +1755,10 @@ local function processStoryWorkers()
     end
 end
 
-local function continueStoryAfterWin(data, power)
-    if CONFIG.Story.StopAtPower and power and power >= CONFIG.Story.StopAtPower then
+local function continueStoryAfterWin(data, power, needsGear)
+    if not needsGear and CONFIG.Story.StopAtPower and power and power >= CONFIG.Story.StopAtPower then
         FARM_STATE.StoryPowerGate = nil
-        STATE.LastAction = "Team power >= " .. tostring(CONFIG.Story.StopAtPower) .. "; returning to Infinite"
+        STATE.LastAction = "Team power >= " .. tostring(CONFIG.Story.StopAtPower) .. " & geared; returning to Raids"
         return exitStoryToInfiniteLobby("power_cap_reached", {Reason = "power_cap_reached"})
     end
     local story = MODULES.SharedStory
@@ -1656,7 +1785,7 @@ local function continueStoryAfterWin(data, power)
     return true
 end
 
-local function processStoryRun(data, worldReady, power)
+local function processStoryRun(data, worldReady, power, needsGear)
     if FARM_STATE.StoryLeavePending then
         return exitStoryToInfiniteLobby(FARM_STATE.StoryLeaveMeta and FARM_STATE.StoryLeaveMeta.Reason or "pending_exit", FARM_STATE.StoryLeaveMeta)
     end
@@ -1676,12 +1805,12 @@ local function processStoryRun(data, worldReady, power)
     if resultUi == "clear" or (progress ~= nil and progress > (run.ProgressBefore or 0)) then
         run.ResultSince = run.ResultSince or now
         if now - run.ResultSince < 1.0 then return true end
-        return continueStoryAfterWin(data, power)
+        return continueStoryAfterWin(data, power, needsGear)
     end
     if resultUi == "defeat" or (run.SawBattle and elapsed >= minBattleSec and (inStory == false or worldReady == true)) then
         run.ResultSince = run.ResultSince or now
         if now - run.ResultSince < CONFIG.Story.ResultGrace then return true end
-        local pauseSec = tonumber(CONFIG.Story.FailPauseSeconds) or 1200
+        local pauseSec = tonumber(CONFIG.Story.FailPauseSeconds) or 600
         local retryAt = now + pauseSec
         FARM_STATE.StoryFail = { Stage = run.Stage, Diff = run.Diff, RequiredPower = run.RequiredPower, Power = power or run.PowerAtStart or 0, RetryAt = retryAt }
         FARM_STATE.StoryPowerGate = nil
@@ -1689,7 +1818,7 @@ local function processStoryRun(data, worldReady, power)
         return exitStoryToInfiniteLobby("story_defeat", {Reason = "story_defeat", Stage = run.Stage})
     end
     if elapsed >= CONFIG.Story.StartTimeout then
-        local pauseSec = tonumber(CONFIG.Story.FailPauseSeconds) or 1200
+        local pauseSec = tonumber(CONFIG.Story.FailPauseSeconds) or 600
         local retryAt = now + pauseSec
         FARM_STATE.StoryFail = { Stage = run.Stage, Diff = run.Diff, RequiredPower = run.RequiredPower, Power = power or run.PowerAtStart or 0, RetryAt = retryAt }
         FARM_STATE.StoryPowerGate = nil
@@ -1699,12 +1828,12 @@ local function processStoryRun(data, worldReady, power)
     return true
 end
 
-local function runStory(data, worldReady, power, infiniteActive)
+local function runStory(data, worldReady, power, infiniteActive, needsGear)
     if not CONFIG.Story.Enabled or not REMOTES.Story or not MODULES.SharedStory then return false end
-    if processStoryRun(data, worldReady, power) then return true end
+    if processStoryRun(data, worldReady, power, needsGear) then return true end
     if FARM_STATE.StoryLeavePending or FARM_STATE.StoryStartPending or WORKERS.StoryLeave or WORKERS.StoryStart then return true end
 
-    if CONFIG.Story.StopAtPower and power and power >= CONFIG.Story.StopAtPower then
+    if not needsGear and CONFIG.Story.StopAtPower and power and power >= CONFIG.Story.StopAtPower then
         FARM_STATE.StoryPowerGate = nil
         return false
     end
@@ -1788,10 +1917,10 @@ local function processReviveWorker()
         STATE.LastRevive = action .. " accepted"
         if action == "giveup" then
             if (worker.Meta and worker.Meta.WasInRaid == true) or RAID_STATE.InRaid == true then
-                triggerRaidFailureCooldown(RAID_STATE.ActiveDiff, "revive_giveup")
+                triggerRaidFailureCooldown(RAID_STATE.ActiveBoss, RAID_STATE.ActiveDiff, "revive_giveup")
             end
             if (worker.Meta and worker.Meta.WasInStory == true) or FARM_STATE.StoryRun ~= nil or getStoryInProgress() == true then
-                local pauseSec = tonumber(CONFIG.Story.FailPauseSeconds) or 1200
+                local pauseSec = tonumber(CONFIG.Story.FailPauseSeconds) or 600
                 local retryAt = clockNow() + pauseSec
                 if FARM_STATE.StoryRun then
                     FARM_STATE.StoryFail = { Stage = FARM_STATE.StoryRun.Stage, Diff = FARM_STATE.StoryRun.Diff, RequiredPower = FARM_STATE.StoryRun.RequiredPower, RetryAt = retryAt }
@@ -1807,7 +1936,7 @@ local function processReviveWorker()
 end
 
 -- ============================================================================
--- AUTO GEAR, SALVAGE & BLACKSMITH BURST AUTO-REFORGE (EQUIPPED ONLY, A / S / X)
+-- AUTO GEAR (ANY STAR), SALVAGE & BURST AUTO-REFORGE (STRICTLY 6★+ EQUIPPED ONLY)
 -- ============================================================================
 local function copyDataWithEquip(data)
     local copy = table.clone(data)
@@ -1871,7 +2000,6 @@ local function runAutoReforge(data, targetTeam)
     if not CONFIG.Reforge.Enabled or not REMOTES.Gear or not MODULES.Equip or not MODULES.Meta then return false end
     if WORKERS.Reforge or WORKERS.Gear or WORKERS.Salvage or clockNow() < RUNTIME.LastReforgeAt then return false end
 
-    -- Clear any lingering pending roll first
     local pending = data.smithPending
     if type(pending) == "table" and pending.id then
         local oldGear = type(data.gear) == "table" and data.gear[pending.id] or nil
@@ -1889,37 +2017,47 @@ local function runAutoReforge(data, targetTeam)
         return false
     end
 
-    -- Find first equipped gear piece below A (0.70)
     local teamList = (type(data.team) == "table" and #data.team > 0) and data.team or targetTeam
     if type(teamList) ~= "table" or type(data.equip) ~= "table" or type(data.gear) ~= "table" then return false end
 
+    local minStars = tonumber(CONFIG.Reforge.MinHeroStars) or 6
+    local hasEligibleHero = false
     local chosenId, chosenHero, chosenGrade, chosenQ = nil, nil, nil, 0
     for _, hero in ipairs(teamList) do
-        local slots = data.equip[hero]
-        if type(slots) == "table" then
-            for _, gid in pairs(slots) do
-                if type(gid) == "string" and type(data.gear[gid]) == "table" then
-                    local gObj = data.gear[gid]
-                    local canReforge = true
-                    if type(MODULES.Equip.Is) == "function" then
-                        local okIs, v = pcall(MODULES.Equip.Is, gObj)
-                        canReforge = okIs and v == true
-                    end
-                    if canReforge then
-                        local gradeId, q = getGearGradeAndQuality(gObj)
-                        if not isReforgeTargetReached(gradeId, q) then
-                            chosenId, chosenHero, chosenGrade, chosenQ = gid, hero, gradeId or "?", q
-                            break
+        if getStarRank(hero, data) >= minStars then
+            hasEligibleHero = true
+            local slots = data.equip[hero]
+            if type(slots) == "table" then
+                for _, gid in pairs(slots) do
+                    if type(gid) == "string" and type(data.gear[gid]) == "table" then
+                        local gObj = data.gear[gid]
+                        local canReforge = true
+                        if type(MODULES.Equip.Is) == "function" then
+                            local okIs, v = pcall(MODULES.Equip.Is, gObj)
+                            canReforge = okIs and v == true
+                        end
+                        if canReforge then
+                            local gradeId, q = getGearGradeAndQuality(gObj)
+                            if not isReforgeTargetReached(gradeId, q) then
+                                chosenId, chosenHero, chosenGrade, chosenQ = gid, hero, gradeId or "?", q
+                                break
+                            end
                         end
                     end
                 end
             end
+            if chosenId then break end
         end
-        if chosenId then break end
+    end
+
+    if not hasEligibleHero then
+        STATE.LastReforge = "waiting for 6★+ equipped hero"
+        RUNTIME.LastReforgeAt = clockNow() + 20
+        return false
     end
 
     if not chosenId then
-        STATE.LastReforge = "all equipped gear A/S/X"
+        STATE.LastReforge = "all 6★+ equipped gear A/S/X"
         RUNTIME.LastReforgeAt = clockNow() + 20
         return false
     end
@@ -2185,7 +2323,7 @@ local function processScrollWorker()
 end
 
 -- ============================================================================
--- AUTO CREST SYSTEM
+-- AUTO CREST SYSTEM (STRICTLY 6★+ EQUIPPED HEROES ONLY)
 -- ============================================================================
 local function resolveCrestRarityRanks()
     local crests = MODULES.Crests
@@ -2278,6 +2416,21 @@ local function runAutoCrest(data, targetTeam)
     if not CONFIG.Crest.Enabled or not REMOTES.Crest or not MODULES.Crests or WORKERS.Crest or clockNow() < (FARM_STATE.CrestRetryAt or 0) then return false end
     local equippedList = (type(data.team) == "table" and #data.team > 0) and data.team or targetTeam
     if type(equippedList) ~= "table" or #equippedList == 0 then return false end
+
+    local minStars = tonumber(CONFIG.Crest.MinHeroStars) or 6
+    local hasEligibleHero = false
+    for _, key in ipairs(equippedList) do
+        if type(key) == "string" and key ~= "" and getStarRank(key, data) >= minStars then
+            hasEligibleHero = true
+            break
+        end
+    end
+    if not hasEligibleHero then
+        STATE.LastCrest = "waiting for 6★+ equipped hero"
+        FARM_STATE.CrestRetryAt = clockNow() + 20
+        return false
+    end
+
     local tokens = tonumber(data.crestTokens or data.crestsTokens or data.tokens) or 0
     local cost = tonumber(MODULES.Crests.RollCost) or 1
     if tokens < cost then return false end
@@ -2292,21 +2445,21 @@ local function runAutoCrest(data, targetTeam)
 
     local chosenHero, chosenSlotIndex, targetRank, phaseLabel = nil, nil, mythicRank, "Mythic/Secret"
     for idx, key in ipairs(equippedList) do
-        if type(key) == "string" and key ~= "" then
+        if type(key) == "string" and key ~= "" and getStarRank(key, data) >= minStars then
             local _, currentRank = extractCrestIdAndRank(getHeroCrestId(data, key))
             if currentRank < mythicRank then chosenHero, chosenSlotIndex, targetRank, phaseLabel = key, idx, mythicRank, "Mythic/Secret"; break end
         end
     end
     if not chosenHero and CONFIG.Crest.UpgradeMythicToSecret and secretRank > mythicRank then
         for idx, key in ipairs(equippedList) do
-            if type(key) == "string" and key ~= "" then
+            if type(key) == "string" and key ~= "" and getStarRank(key, data) >= minStars then
                 local _, currentRank = extractCrestIdAndRank(getHeroCrestId(data, key))
                 if currentRank < secretRank then chosenHero, chosenSlotIndex, targetRank, phaseLabel = key, idx, secretRank, "Secret upgrade"; break end
             end
         end
     end
     if not chosenHero then
-        STATE.LastCrest = CONFIG.Crest.UpgradeMythicToSecret and "all equipped heroes have Secret" or "all equipped heroes have Mythic/Secret"
+        STATE.LastCrest = CONFIG.Crest.UpgradeMythicToSecret and "all 6★+ equipped heroes have Secret" or "all 6★+ equipped heroes have Mythic/Secret"
         FARM_STATE.CrestRetryAt = clockNow() + 60
         return false
     end
@@ -2380,7 +2533,7 @@ local function processCrestWorker()
 end
 
 -- ============================================================================
--- AWAKENING / EVOLVE: STRICT 6+ STARS ONLY (runs every cycle)
+-- AWAKENING / EVOLVE: STRICT 6+ STARS ONLY
 -- ============================================================================
 local function invokeEvolveHero(key)
     if CONFIG.Evolve.AutoCraftMedals then
@@ -2526,7 +2679,7 @@ local function processRamenWorker()
 end
 
 -- ============================================================================
--- PETS & EGGS (ANTI-SPAM SLOT GUARD)
+-- PETS & EGGS
 -- ============================================================================
 local function petRarity(petInfo)
     if type(petInfo) ~= "table" then return 0 end
@@ -2771,14 +2924,14 @@ local function runStaggeredMaintenance(data, targetTeam)
     RUNTIME.MaintenanceIndex = (RUNTIME.MaintenanceIndex % count) + 1
 end
 
-local function runFarmScheduler(data, teamConfirmed, tutorialActive)
+local function runFarmScheduler(data, teamConfirmed, tutorialActive, targetTeam)
     if tutorialActive then STATE.LastAction = "Tutorial is active; farm scheduler paused"; return end
     if not teamConfirmed then return end
     local rawWorldReady = getWorldReady()
     local power = getTeamPower(data)
     local storyInProgress = getStoryInProgress()
+    local needsGear, gearedCount, teamCount = teamNeedsGear(data, targetTeam)
 
-    -- Handle dangling Story session if script reloaded mid-stage
     if storyInProgress == true and not FARM_STATE.StoryRun and not RAID_STATE.InRaid then
         if FARM_STATE.StoryLeavePending or (FARM_STATE.StoryFail and clockNow() < (FARM_STATE.StoryFail.RetryAt or 0)) then
             exitStoryToInfiniteLobby("dangling_story_session", {Reason = "dangling_story_session"})
@@ -2815,17 +2968,23 @@ local function runFarmScheduler(data, teamConfirmed, tutorialActive)
 
     -- 1. Finish / exit any active Story session first
     if storyActive then
-        runStory(data, worldReady, power, infiniteActive)
+        runStory(data, worldReady, power, infiniteActive, needsGear)
         return
     end
 
-    -- 2. Priority 1: Raid Boss (rb_twin)
-    if runAutoRaid(data, worldReady, power, infiniteActive) then return end
+    -- 2. Gear-First Rule: even at 30k+ power, run Auto Story until all 4 team heroes have gear equipped
+    if needsGear and not raidActive then
+        STATE.LastRaid = string.format("paused (gearing team %d/%d via Story)", gearedCount, teamCount)
+        if runStory(data, worldReady, power, infiniteActive, true) then return end
+    end
 
-    -- 3. Priority 2: Story (< 30k power, 20m defeat cooldown)
-    if runStory(data, worldReady, power, infiniteActive) then return end
+    -- 3. Priority 1: Raid Progression (rb_golem at 37k+, rb_twin at 60k+)
+    if not needsGear and runAutoRaid(data, worldReady, power, infiniteActive) then return end
 
-    -- 4. Priority 3: Infinite lobby
+    -- 4. Priority 2: Story (< 30k power, 10m defeat cooldown)
+    if runStory(data, worldReady, power, infiniteActive, needsGear) then return end
+
+    -- 5. Priority 3: Infinite lobby
     ensureInfiniteLobby()
 end
 
@@ -2854,7 +3013,7 @@ local function runCycle()
 
     if not tutorialActive then
         runStarUpgrade(data, targetTeam)
-        -- Scroll Leveling, Auto-Awaken & Burst Reforge run EVERY cycle outside the staggered queue
+        -- Scroll Leveling, Auto-Awaken & Burst Reforge (6★+ only) run outside staggered queue
         runAutoLevel(data, targetTeam)
         runAutoEvolve(data, targetTeam)
         runAutoReforge(data, targetTeam)
@@ -2864,7 +3023,7 @@ local function runCycle()
     end
 
     runSummon(data, tutorialActive)
-    runFarmScheduler(data, teamConfirmed, tutorialActive)
+    runFarmScheduler(data, teamConfirmed, tutorialActive, targetTeam)
 
     STATE.Running = RUNTIME.Running
     STATE.Player = LocalPlayer and LocalPlayer.Name or "unknown"
@@ -2903,6 +3062,8 @@ local function clearLogs() table.clear(LOG_BUFFER) end
 local function status()
     local data = RUNTIME.Initialized and getData() or nil
     local storyPauseLeft = FARM_STATE.StoryFail and math.max(0, math.ceil((FARM_STATE.StoryFail.RetryAt or FARM_STATE.StoryRetryAt or 0) - clockNow())) or 0
+    local needsGear, gearedCount, teamCount = false, 0, 0
+    if data then needsGear, gearedCount, teamCount = teamNeedsGear(data, STATE.TargetTeam) end
     return {
         Version = VERSION, Running = RUNTIME.Running, Mode = CONFIG.Farm.Mode, Cycles = RUNTIME.CycleCount,
         Player = LocalPlayer and LocalPlayer.Name or "unknown",
@@ -2913,6 +3074,7 @@ local function status()
         Power = data and getTeamPower(data) or nil,
         Team = data and (data.team or {}) or STATE.Team,
         TargetTeam = STATE.TargetTeam,
+        TeamGear = string.format("%d/%d%s", gearedCount, teamCount, needsGear and " (STORY)" or " (OK)"),
         ConfirmedOwnedHeroes = data and #collectHeroKeys(data) or STATE.ConfirmedOwnedHeroes,
         LastAction = STATE.LastAction,
         Tutorial = data and (tonumber(data.tut) == 2 and "complete" or (tutorialIsActive(data) and "active" or "inactive")) or "unavailable",
