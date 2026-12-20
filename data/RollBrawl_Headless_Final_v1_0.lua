@@ -1,22 +1,23 @@
 --[[
     ROLL BRAWL / ANIME PIXEL LEGENDS - UNIFIED HEADLESS FARM
-    Version: 4.6
+    Version: 4.10
+      - FIX: Bounded rare-drop alert cache and prevented duplicate summon retries while a request is unresolved
+      - FIX: Track/clean anti-AFK, VFX, and raid event connections; invalidate stale worker results on Stop
+      - FIX: Handle newly spawned VFX without recurring full Workspace scans
+      - FIX: Report protected 3D no-render as unsupported; verify low-graphics and FPS-cap fallbacks
+      - FIX: Removed blind mid-fight Boss Rush polling (only continues on rushwin event)
+      - FIX: Removed "start" from Boss Rush continue fallbacks + added 60s error cooldown
+      - REMOVED: WorldBoss logic
+      - SAFE: Secret Boss disabled by default until remote arguments are confirmed
       - Priority Order:
         1. Gear Check (Story if any team hero has 0 gear)
-        2. Boss Rush (80k+ power; auto-continues 1-10 via wave/rushwin; rushend win = 1h wait; defeat = NEVER retry; 18s timeout handoff)
-        3. Pixelmas / Krampus Raid (35k+ power; Diff 1 ONLY; defeat = 10m retry; Glacier Leash webhook)
+        2. Boss Rush (80k+ power; auto-continues 1-10 on rushwin; win = 1h wait; defeat = 15m retry)
+        3. Pixelmas / Krampus Raid (35k+ power; Diff 1 ONLY; defeat = 10m retry)
         4. Story (<30k power, 10m defeat cooldown)
         5. Infinite Lobby
-      - Normal Raid Bosses (rb_golem / rb_twin): KEPT intact, just disabled (CONFIG.Raid.Enabled = false)
-      - Pixelmas Auto-Claim Quest: Enabled via PixelmasClaim remote
-      - Team: Always equips highest & best stars (6★ -> 5★ -> 4★ -> etc.)
-      - Summon: ALWAYS STANDARD (BannerId = nil), stops at 30k+ power, fixed daily free pull
-      - Gear: Equips best available gear on ANY star hero
-      - Crest & Burst Auto-Reforge: STRICTLY 6★+ equipped heroes only
-      - All 4.4 schema fixes included (BattleClock, Shared.Ramen MealById/CanCook, Shared.Pets BagCap)
 ]]
 
-local VERSION = "4.6"
+local VERSION = "4.10"
 local GEN = (type(getgenv) == "function" and getgenv()) or _G
 
 if type(GEN.RollBrawlHeadless) == "table" and type(GEN.RollBrawlHeadless.Stop) == "function" then
@@ -27,6 +28,17 @@ local CONFIG = {
     AutoStart = true,
     LoopDelay = 4.5,
     AntiAFK = true,
+
+    -- Low-Lag fallback. True 3D no-render is protected by RobloxScriptSecurity
+    -- and did not disable rendering in the tested client, so it is not advertised.
+    Performance = {
+        Enabled = true,
+        Disable3DRendering = false,
+        FPSCap = 10,
+        DisableShadows = true,
+        DisableParticles = true,
+        DisablePostEffects = true,
+    },
 
     Log = {
         Enabled = false,
@@ -44,15 +56,24 @@ local CONFIG = {
         ResumeInfiniteIfPaused = true,
     },
 
-    -- 1ST PRIORITY: Boss Rush (80k power, 1-10 auto-continue, win -> 1h cooldown, defeat -> NEVER retry)
+    -- Secret Boss (disabled until exact remote signature is confirmed)
+    SecretBoss = {
+        Enabled = false,
+    },
+
+    -- 1ST PRIORITY: Boss Rush (80k power, 1-10 continue ONLY on rushwin)
     BossRush = {
         Enabled = true,
         RushId = "bijuu",
         MinPower = 80000,
-        WinCooldownSeconds = 3600,  -- Come back next hour after winning
+        WinCooldownSeconds = 3600,
+        LoseCooldownSeconds = 900,  -- Re-enter after 15m instead of permanent lockout
+        ErrorCooldownSeconds = 60,  -- Prevents instant reset/re-entry loops
+        DisableOnLose = false,
         RetryDelay = 10,
         StartTimeout = 18.0,
-        ContinueTimeout = 18.0,     -- 15s ChoiceTimeout + 3s buffer
+        ContinueTimeout = 18.0,
+        ContinuePollDelay = 3.0,
     },
 
     -- 2ND PRIORITY: Pixelmas / Krampus Raid (35k power, Diff 1 only, defeat -> 10m retry)
@@ -60,18 +81,18 @@ local CONFIG = {
         Enabled = true,
         BossKey = "krampus",
         MinPower = 35000,
-        Diff = 1,                   -- STRICTLY Difficulty 1 (fastest materials)
-        FailPauseSeconds = 600,     -- 10m pause after defeat / giveup
+        Diff = 1,
+        FailPauseSeconds = 600,
         LoopDelay = 2.0,
         StartTimeout = 14.0,
         LobbyTimeout = 15.0,
         AutoClaimQuest = true,
-        ClaimDelay = 30,
+        ClaimDelay = 20,
     },
 
-    -- NORMAL RAIDS: Kept in script, disabled for now
+    -- NORMAL RAIDS: Kept in script, disabled while Pixelmas is active
     Raid = {
-        Enabled = false,            -- Disabled while Pixelmas event is active
+        Enabled = false,
         Boss = "rb_twin",
         GolemBoss = "rb_golem",
         TwinBoss = "rb_twin",
@@ -152,6 +173,7 @@ local CONFIG = {
     Evolve = {
         Enabled = true,
         MinStars = 6,
+        AllowFiveStarIfNoSixStar = true,
         AutoCraftMedals = true,
         OnlyTopTeam = false,
         RetryDelay = 15,
@@ -201,6 +223,7 @@ local CONFIG = {
         BannerId = nil,
         FallbackToStandard = true,
         StopAtPower = 30000,
+        KeepSummoningUntilSixStar = true,
         SpendAllNormalGems = true,
         UseDailyFreePull = true,
         PullSizes = {50, 10},
@@ -240,22 +263,31 @@ local CONFIG = {
 
     Notify = {
         Enabled = true,
-        SummonWebhookURL = "https://discord.com/api/webhooks/1581495781129715872/Kf9x7Lr-yi76kdnWdQCWx5ehsukmp6bUJWNiwBhk64Oc3ffhl_SzoBHqycv7A772zDEx",
-        DropWebhookURL = "https://discord.com/api/webhooks/1582555075421671494/E2zxlM1BcTE97ihP6BJHPMOfd9pbiWVY18NaMvIHH3brfeU-xoIeFFJ38XYm9alDPng6",
+        -- Set these in getgenv() at runtime instead of embedding webhook secrets here.
+        SummonWebhookURL = "",
+        DropWebhookURL = "",
     },
 }
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local HttpService = game:GetService("HttpService")
+local RunService = game:GetService("RunService")
+local Lighting = game:GetService("Lighting")
 local LocalPlayer = Players.LocalPlayer
 
 local RUNTIME = {
-    Running = false, Initialized = false, AntiAfkConnected = false, CycleCount = 0, RunToken = 0,
+    Running = false, Initialized = false, AntiAfkConnected = false, LowLagApplied = false,
+    CycleCount = 0, RunToken = 0,
     LastError = nil, LastErrorAt = 0, LastSummonAt = 0, LastTeamAt = 0, LastSpeedAt = 0,
     LastAutoAt = 0, LastUpgradeAt = 0, LastClaimAt = 0, LastCodeAt = 0, LastReviveAt = 0,
     LastEvolveAt = 0, LastRamenAt = 0, LastPetAt = 0, LastAuctionAt = 0, LastInfiniteResumeAt = 0,
-    LastReforgeAt = 0, LastPixelmasClaimAt = 0, NextCode = 1, TutorialNextTry = 0, MaintenanceIndex = 1,
+    LastReforgeAt = 0, LastPixelmasClaimAt = 0,
+    LastLogFlushAt = 0, NextRareDropPruneAt = 0,
+    NoRenderStatus = "not supported by tested client",
+    GraphicsQualityStatus = "not tested",
+    FPSCapStatus = "not tested",
+    NextCode = 1, TutorialNextTry = 0, MaintenanceIndex = 1,
 }
 
 local STATE = {
@@ -291,15 +323,15 @@ local BOSS_RUSH_STATE = {
     MaxStages = 10,
     BusyUntil = 0,
     NextContinueAt = 0,
-    ContinueDeadline = 0,        -- Safety timeout (15s ChoiceTimeout + 3s buffer)
-    PermanentlyDisabled = false, -- Set true on rushend lose (never retry)
-    CooldownUntil = 0,           -- Set to +3600s on full clear win
+    ContinueDeadline = 0,
+    PermanentlyDisabled = false,
+    CooldownUntil = 0,
     CooldownReason = nil,
     LastEndTick = 0,
 }
 
 local PIXELMAS_STATE = {
-    CooldownUntil = 0,           -- Set to +600s on defeat at Diff 1
+    CooldownUntil = 0,
     CooldownReason = nil,
     BusyUntil = 0,
     LastEndTick = 0,
@@ -319,28 +351,140 @@ GEN.RollBrawlLogs = LOG_BUFFER
 
 local function clockNow() return os.clock() end
 local function safeText(value) return tostring(value or "") end
-local function logEvent() end
-local function flushLogFile() return true end
-local function dumpModulesToFile() return "" end
+
+local function flushLogFile()
+    if not CONFIG.Log.SaveToFile or type(writefile) ~= "function" then return false end
+    local ok = pcall(writefile, CONFIG.Log.FileName, table.concat(LOG_BUFFER, "\n"))
+    if ok then RUNTIME.LastLogFlushAt = clockNow() end
+    return ok
+end
+
+local function logEvent(level, message)
+    if not CONFIG.Log.Enabled then return end
+    local line = string.format("[%s] [%s] %s", os.date("%Y-%m-%d %H:%M:%S"), tostring(level or "INFO"), safeText(message))
+    LOG_BUFFER[#LOG_BUFFER + 1] = line
+    local maxEntries = math.max(10, math.floor(tonumber(CONFIG.Log.MaxEntries) or 200))
+    while #LOG_BUFFER > maxEntries do table.remove(LOG_BUFFER, 1) end
+    if CONFIG.Log.Console then print("[RollBrawl] " .. line) end
+    local flushEvery = math.max(1, tonumber(CONFIG.Log.FlushInterval) or 10)
+    if CONFIG.Log.SaveToFile and clockNow() - RUNTIME.LastLogFlushAt >= flushEvery then
+        flushLogFile()
+    end
+end
+
+local function dumpModulesToFile()
+    local lines = {"Roll Brawl module/remote status", "Version: " .. VERSION, "PlaceId: " .. tostring(game.PlaceId)}
+    for name, module in pairs(MODULES) do
+        lines[#lines + 1] = "MODULE " .. tostring(name) .. " = " .. type(module)
+    end
+    for name, remote in pairs(REMOTES) do
+        lines[#lines + 1] = "REMOTE " .. tostring(name) .. " = " .. (remote and remote.ClassName or "missing")
+    end
+    table.sort(lines)
+    local content = table.concat(lines, "\n")
+    if type(writefile) == "function" then pcall(writefile, CONFIG.Log.DumpFileName, content) end
+    return content
+end
+
+-- Set3dRenderingEnabled is marked RobloxScriptSecurity. In the tested executor,
+-- pcall returned success but the 3D scene remained visible. Do not claim this worked.
+local function set3DRendering(enabled)
+    RUNTIME.NoRenderStatus = "unsupported: protected engine API; call was not attempted"
+    return false, RUNTIME.NoRenderStatus
+end
+
+local function trackConnection(connection)
+    if connection then CONNECTIONS[#CONNECTIONS + 1] = connection end
+    return connection
+end
+
+local function disablePerformanceInstance(obj)
+    if not obj then return end
+    pcall(function()
+        if obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Beam")
+            or obj:IsA("Fire") or obj:IsA("Smoke") or obj:IsA("Sparkles") then
+            obj.Enabled = false
+        elseif CONFIG.Performance.DisableShadows and obj:IsA("BasePart") then
+            obj.CastShadow = false
+        end
+    end)
+end
+
+local function disablePostEffect(obj)
+    if not obj then return end
+    pcall(function()
+        if obj:IsA("PostEffect") then obj.Enabled = false end
+    end)
+end
+
+local function applyLowLagMode()
+    local perf = CONFIG.Performance
+    if not perf or not perf.Enabled or RUNTIME.LowLagApplied then return end
+    RUNTIME.LowLagApplied = true
+
+    -- True no-render is unavailable in the tested client. Use supported low-graphics
+    -- and frame-cap fallbacks instead of a fake white ScreenGui overlay.
+    RUNTIME.NoRenderStatus = "unavailable: Set3dRenderingEnabled is protected and had no visual effect"
+
+    local qualityOk, qualityApplied = pcall(function()
+        local rendering = settings().Rendering
+        rendering.QualityLevel = Enum.QualityLevel.Level01
+        return rendering.QualityLevel == Enum.QualityLevel.Level01
+    end)
+    RUNTIME.GraphicsQualityStatus = (qualityOk and qualityApplied)
+        and "Level01 confirmed" or "Level01 request failed or could not be verified"
+
+    if perf.DisableShadows then
+        pcall(function() Lighting.GlobalShadows = false end)
+        pcall(function() Lighting.FogEnd = 9e9 end)
+    end
+
+    if perf.DisablePostEffects then
+        pcall(function()
+            for _, obj in ipairs(Lighting:GetDescendants()) do disablePostEffect(obj) end
+            trackConnection(Lighting.DescendantAdded:Connect(disablePostEffect))
+        end)
+    end
+
+    if perf.DisableParticles then
+        pcall(function()
+            -- One initial pass for existing instances; newly spawned VFX are handled by one event listener.
+            for _, obj in ipairs(workspace:GetDescendants()) do disablePerformanceInstance(obj) end
+            trackConnection(workspace.DescendantAdded:Connect(disablePerformanceInstance))
+        end)
+    end
+
+    if type(setfpscap) == "function" and tonumber(perf.FPSCap) then
+        local capOk = pcall(function() setfpscap(tonumber(perf.FPSCap)) end)
+        RUNTIME.FPSCapStatus = capOk and ("requested " .. tostring(tonumber(perf.FPSCap)) .. " FPS")
+            or "FPS cap request failed"
+    else
+        RUNTIME.FPSCapStatus = "executor setfpscap unavailable"
+    end
+end
 
 local function setupAntiAfk()
     if not CONFIG.AntiAFK or RUNTIME.AntiAfkConnected or not LocalPlayer then return end
-    RUNTIME.AntiAfkConnected = true
-    pcall(function()
+    local ok, connection = pcall(function()
         local vu = game:GetService("VirtualUser")
-        LocalPlayer.Idled:Connect(function()
+        return LocalPlayer.Idled:Connect(function()
             pcall(function()
                 vu:CaptureController()
                 vu:ClickButton2(Vector2.new())
             end)
         end)
     end)
+    if ok and connection then
+        trackConnection(connection)
+        RUNTIME.AntiAfkConnected = true
+    end
 end
 
 local function setError(message)
     RUNTIME.LastError = safeText(message)
     STATE.LastError = RUNTIME.LastError
     RUNTIME.LastErrorAt = clockNow()
+    logEvent("ERROR", RUNTIME.LastError)
 end
 
 local function clearError()
@@ -431,6 +575,7 @@ local function refreshOptionalRemotes()
         {"Pet", "RemoteFunction"}, {"Auction", "RemoteFunction"}, {"Raid", "RemoteFunction"}, {"Party", "RemoteEvent"},
         {"Battle", "RemoteEvent"}, {"GiveReward", "RemoteEvent"},
         {"Rush", "RemoteFunction"}, {"PixelmasClaim", "RemoteFunction"}, {"PixelmasBuy", "RemoteFunction"},
+        {"Secret", "RemoteFunction"},
     }
     for _, item in ipairs(optionalRemotes) do
         if not REMOTES[item[1]] then
@@ -592,6 +737,15 @@ local function collectHeroKeys(data)
     return keys
 end
 
+local function hasAnySixStar(data)
+    for _, key in ipairs(collectHeroKeys(data or {})) do
+        if getStarRank(key, data) >= 6 then
+            return true
+        end
+    end
+    return false
+end
+
 local function measureHeroCombatPower(data, key)
     local meta = MODULES.Meta
     local dpsScore = 0
@@ -751,11 +905,16 @@ local function ensureInfiniteLobby()
 end
 
 local function launchWorker(name, fn, meta)
-    if WORKERS[name] then return false end
-    local worker = {Done = false, StartedAt = clockNow(), Meta = meta}
+    if not RUNTIME.Running or WORKERS[name] then return false end
+    local worker = {Done = false, StartedAt = clockNow(), Meta = meta, Token = RUNTIME.RunToken}
     WORKERS[name] = worker
     task.spawn(function()
-        worker.Ok, worker.Result = pcall(fn)
+        local ok, result = pcall(fn)
+        if not RUNTIME.Running or worker.Token ~= RUNTIME.RunToken then
+            worker.Cancelled = true
+            return
+        end
+        worker.Ok, worker.Result = ok, result
         worker.Done = true
         worker.FinishedAt = clockNow()
     end)
@@ -914,6 +1073,16 @@ local function classifyRareRaidDrop(itemKey)
     return nil, nil
 end
 
+local function pruneRareDropAlerts(nowAt)
+    if nowAt < (RUNTIME.NextRareDropPruneAt or 0) then return end
+    RUNTIME.NextRareDropPruneAt = nowAt + 120
+    for key, timestamp in pairs(RARE_DROP_LAST_ALERT) do
+        if type(timestamp) ~= "number" or nowAt - timestamp > 600 then
+            RARE_DROP_LAST_ALERT[key] = nil
+        end
+    end
+end
+
 local function notifyRareRaidDrop(itemKey, bossKey, diff)
     if not CONFIG.Notify.Enabled then return end
     local webhookUrl = resolveDropWebhookUrl()
@@ -921,8 +1090,10 @@ local function notifyRareRaidDrop(itemKey, bossKey, diff)
     local dropTag, displayName = classifyRareRaidDrop(itemKey)
     if not dropTag then return end
     local nowAt = clockNow()
+    pruneRareDropAlerts(nowAt)
     local sig = itemKey .. "_" .. tostring(math.floor(nowAt / 10))
-    if RARE_DROP_LAST_ALERT[sig] then return end
+    local lastAlertAt = RARE_DROP_LAST_ALERT[sig]
+    if type(lastAlertAt) == "number" and nowAt - lastAlertAt < 10 then return end
     RARE_DROP_LAST_ALERT[sig] = nowAt
 
     local raidMod = MODULES.SharedRaid
@@ -1202,9 +1373,12 @@ local function runSummon(data, tutorialActive)
     if not CONFIG.Summon.Enabled then STATE.SummonDecision = "Disabled"; return end
 
     local power = getTeamPower(data)
+    local hasSix = hasAnySixStar(data)
     if CONFIG.Summon.StopAtPower and power and power >= CONFIG.Summon.StopAtPower then
-        STATE.SummonDecision = "Stopped (team power " .. tostring(math.floor(power)) .. " >= " .. tostring(CONFIG.Summon.StopAtPower) .. ")"
-        return
+        if not CONFIG.Summon.KeepSummoningUntilSixStar or hasSix then
+            STATE.SummonDecision = "Stopped (team power " .. tostring(math.floor(power)) .. " >= " .. tostring(CONFIG.Summon.StopAtPower) .. ")"
+            return
+        end
     end
 
     if WORKERS.Summon or clockNow() < RUNTIME.LastSummonAt then return end
@@ -1268,12 +1442,14 @@ local function processSummonWorker(data)
         local age = clockNow() - (meta.StartedAt or active.StartedAt or clockNow())
         if age >= CONFIG.Summon.RequestTimeout and clockNow() - (meta.LastWatchAt or 0) >= CONFIG.Summon.WatchdogPoll then
             meta.LastWatchAt = clockNow()
-            if summonInventoryFingerprint(data) ~= meta.InventoryBefore then
+            if summonInventoryFingerprint(data) ~= meta.InventoryBefore and not meta.EffectObserved then
+                meta.EffectObserved = true
                 local newHighStars = newlyOwnedHighStars(meta.HighStarSnapshot, getData() or data)
                 if #newHighStars > 0 then notifyHighStars(newHighStars, (meta.BannerId or "Standard") .. " summon (updated before response)") end
-                detachSummonWorker(active, "summon effect observed; releasing delayed response", CONFIG.Summon.RetryAfterSuccess)
-            elseif age >= CONFIG.Summon.AmbiguousGrace then
-                detachSummonWorker(active, "unresolved summon released after 20s grace; retrying", CONFIG.Summon.RetryAfterAmbiguous)
+                STATE.LastSummon = "summon effect observed; waiting for original response (no duplicate retry)"
+            elseif age >= CONFIG.Summon.AmbiguousGrace and not meta.Ambiguous then
+                meta.Ambiguous = true
+                STATE.LastSummon = "summon request still pending; retry paused to avoid duplicate spending"
             end
         end
         return
@@ -1372,10 +1548,14 @@ end
 local function runPixelmasClaim(data)
     if not CONFIG.Pixelmas.AutoClaimQuest or not REMOTES.PixelmasClaim or WORKERS.PixelmasClaim or clockNow() < RUNTIME.LastPixelmasClaimAt then return end
     if type(data.pixelmas) ~= "table" then return end
+    local pmData = data.pixelmas
+    local pmMod = MODULES.SharedPixelmas
+    local rows = (type(pmMod) == "table" and type(pmMod.Rows) == "table") and pmMod.Rows or {}
+
     launchWorker("PixelmasClaim", function()
         local candidates = PIXELMAS_CLAIM_CACHE and {PIXELMAS_CLAIM_CACHE} or {
-            {mode = "none"},
             {mode = "arg", arg = "all"},
+            {mode = "none"},
             {mode = "arg", arg = "quest"},
         }
         local lastRes = nil
@@ -1392,9 +1572,30 @@ local function runPixelmasClaim(data)
                 return res
             end
         end
-        return lastRes
+
+        local mask = tonumber(pmData.mask) or 0
+        local claimed = 0
+        for idx, row in ipairs(rows) do
+            local bit = 2 ^ (idx - 1)
+            local alreadyClaimed = (math.floor(mask / bit) % 2) == 1
+            if not alreadyClaimed then
+                local qid = (type(row) == "table" and (row.id or row.key)) or idx
+                local ok, res = pcall(function() return REMOTES.PixelmasClaim:InvokeServer(qid) end)
+                if ok and type(res) == "table" and res.ok == true then
+                    claimed = claimed + 1
+                else
+                    local ok2, res2 = pcall(function() return REMOTES.PixelmasClaim:InvokeServer("claim", qid) end)
+                    if ok2 and type(res2) == "table" and res2.ok == true then claimed = claimed + 1 end
+                end
+                task.wait(0.1)
+            end
+        end
+        if claimed > 0 then
+            return {ok = true, msg = "claimed " .. tostring(claimed)}
+        end
+        return lastRes or {ok = false, msg = "none ready"}
     end, {})
-    RUNTIME.LastPixelmasClaimAt = clockNow() + (tonumber(CONFIG.Pixelmas.ClaimDelay) or 30)
+    RUNTIME.LastPixelmasClaimAt = clockNow() + (tonumber(CONFIG.Pixelmas.ClaimDelay) or 20)
 end
 
 local function processPixelmasClaimWorker()
@@ -1402,7 +1603,7 @@ local function processPixelmasClaimWorker()
     if not worker then return end
     local res = worker.Result
     if worker.Ok and type(res) == "table" and res.ok == true then
-        STATE.LastPixelmasClaim = "claimed"
+        STATE.LastPixelmasClaim = tostring(res.msg or "claimed")
         scanTableForRareDrops(res, CONFIG.Pixelmas.BossKey, CONFIG.Pixelmas.Diff)
     else
         local msg = type(res) == "table" and tostring(res.msg or "none ready") or "none ready"
@@ -1503,15 +1704,24 @@ local function getStoryInProgress()
 end
 
 -- ============================================================================
--- PRIORITY 1: BOSS RUSH (80k+, 1-10 auto-continue, win = +1h, lose = NEVER retry)
+-- PRIORITY 1: BOSS RUSH (80k+, continue ONLY on rushwin, clean handoff)
 -- ============================================================================
-local function releaseToNextActivity(reason)
+local function releaseToNextActivity(reason, cooldownSeconds)
     BOSS_RUSH_STATE.InRush = false
     BOSS_RUSH_STATE.Stage = 1
     BOSS_RUSH_STATE.BusyUntil = 0
     BOSS_RUSH_STATE.NextContinueAt = 0
     BOSS_RUSH_STATE.ContinueDeadline = 0
     BOSS_RUSH_STATE.LastEndTick = clockNow()
+
+    if cooldownSeconds and cooldownSeconds > 0 then
+        BOSS_RUSH_STATE.CooldownUntil = clockNow() + cooldownSeconds
+        BOSS_RUSH_STATE.CooldownReason = reason or "cooldown"
+    end
+
+    RAID_STATE.BusyUntil = 0
+    FARM_STATE.TransitionUntil = 0
+
     if reason then
         STATE.LastBossRush = reason
     end
@@ -1520,13 +1730,14 @@ end
 local function sendBossRushContinue(reason)
     if not REMOTES.Rush or WORKERS.BossRushContinue then return end
     local now = clockNow()
-    BOSS_RUSH_STATE.NextContinueAt = now + 2.0
+    BOSS_RUSH_STATE.NextContinueAt = now + (tonumber(CONFIG.BossRush.ContinuePollDelay) or 3.0)
 
     if BOSS_RUSH_STATE.ContinueDeadline <= now then
         BOSS_RUSH_STATE.ContinueDeadline = now + (tonumber(CONFIG.BossRush.ContinueTimeout) or 18.0)
     end
 
     launchWorker("BossRushContinue", function()
+        -- Never include "start" here so it cannot restart the rush mid-run
         local actions = RUSH_CONTINUE_CACHE and {RUSH_CONTINUE_CACHE} or {"continue", "next", "keep", "fight", "yes"}
         local lastRes = nil
         for _, act in ipairs(actions) do
@@ -1549,13 +1760,17 @@ end
 local function triggerBossRushResult(won, reason)
     if won then
         local cd = tonumber(CONFIG.BossRush.WinCooldownSeconds) or 3600
-        BOSS_RUSH_STATE.CooldownUntil = clockNow() + cd
-        BOSS_RUSH_STATE.CooldownReason = "won_hourly_wait"
-        releaseToNextActivity("cleared all " .. tostring(BOSS_RUSH_STATE.MaxStages) .. " -> next in " .. tostring(cd) .. "s")
+        BOSS_RUSH_STATE.PermanentlyDisabled = false
+        releaseToNextActivity("cleared all " .. tostring(BOSS_RUSH_STATE.MaxStages) .. " -> Pixelmas next (Rush in " .. tostring(cd) .. "s)", cd)
     else
-        BOSS_RUSH_STATE.PermanentlyDisabled = true
-        BOSS_RUSH_STATE.CooldownReason = reason or "lose"
-        releaseToNextActivity("DISABLED after defeat (" .. tostring(reason or "lose") .. ") -> moving to next activity")
+        local disableOnLose = (CONFIG.BossRush.DisableOnLose == true)
+        BOSS_RUSH_STATE.PermanentlyDisabled = disableOnLose
+        local loseCd = tonumber(CONFIG.BossRush.LoseCooldownSeconds) or 900
+        if disableOnLose then
+            releaseToNextActivity("DISABLED after defeat (" .. tostring(reason or "lose") .. ") -> Pixelmas next", loseCd)
+        else
+            releaseToNextActivity("ended (" .. tostring(reason or "lose") .. ") -> Pixelmas next (retry in " .. tostring(loseCd) .. "s)", loseCd)
+        end
     end
 end
 
@@ -1563,7 +1778,8 @@ local function processBossRushWorkers()
     if BOSS_RUSH_STATE.InRush
         and BOSS_RUSH_STATE.ContinueDeadline > 0
         and clockNow() >= BOSS_RUSH_STATE.ContinueDeadline then
-        releaseToNextActivity("continue timeout -> moving to next activity")
+        local errCd = tonumber(CONFIG.BossRush.ErrorCooldownSeconds) or 60
+        releaseToNextActivity("continue timeout -> Pixelmas next (retry in " .. tostring(errCd) .. "s)", errCd)
         return
     end
 
@@ -1573,16 +1789,16 @@ local function processBossRushWorkers()
         if startWorker.Ok and res ~= false and (type(res) ~= "table" or res.ok ~= false) then
             BOSS_RUSH_STATE.InRush = true
             BOSS_RUSH_STATE.ContinueDeadline = 0
+            BOSS_RUSH_STATE.NextContinueAt = 0
             STATE.LastBossRush = "active (1/" .. tostring(BOSS_RUSH_STATE.MaxStages) .. ")"
         else
             local msg = type(res) == "table" and tostring(res.msg or "rejected") or safeText(res)
-            BOSS_RUSH_STATE.BusyUntil = clockNow() + (tonumber(CONFIG.BossRush.RetryDelay) or 10)
-            if string.find(string.lower(msg), "cooldown", 1, true) or string.find(string.lower(msg), "rest", 1, true) then
-                BOSS_RUSH_STATE.CooldownUntil = clockNow() + 600
-                BOSS_RUSH_STATE.CooldownReason = "server_cooldown"
-                releaseToNextActivity("server cooldown -> skipping to next activity")
+            local lower = string.lower(msg)
+            if string.find(lower, "cooldown", 1, true) or string.find(lower, "rest", 1, true) then
+                releaseToNextActivity("server cooldown -> Pixelmas next", 600)
             else
-                releaseToNextActivity("start rejected: " .. msg)
+                local errCd = tonumber(CONFIG.BossRush.ErrorCooldownSeconds) or 60
+                releaseToNextActivity("start rejected: " .. msg, errCd)
             end
         end
     end
@@ -1598,7 +1814,13 @@ local function processBossRushWorkers()
                 BOSS_RUSH_STATE.Stage, BOSS_RUSH_STATE.MaxStages,
                 type(res) == "table" and tostring(res.msg or "wait") or "wait")
             if BOSS_RUSH_STATE.InRush and clockNow() < BOSS_RUSH_STATE.ContinueDeadline then
-                sendBossRushContinue("retry")
+                local runToken = RUNTIME.RunToken
+                task.delay(tonumber(CONFIG.BossRush.ContinuePollDelay) or 3.0, function()
+                    if RUNTIME.Running and runToken == RUNTIME.RunToken
+                        and BOSS_RUSH_STATE.InRush and clockNow() < BOSS_RUSH_STATE.ContinueDeadline then
+                        sendBossRushContinue("retry")
+                    end
+                end)
             end
         end
     end
@@ -1615,7 +1837,8 @@ local function runBossRush(data, worldReady, power, infiniteActive)
     end
     if BOSS_RUSH_STATE.InRush then
         if BOSS_RUSH_STATE.ContinueDeadline > 0 and clockNow() >= BOSS_RUSH_STATE.ContinueDeadline then
-            releaseToNextActivity("continue timeout -> moving to next activity")
+            local errCd = tonumber(CONFIG.BossRush.ErrorCooldownSeconds) or 60
+            releaseToNextActivity("continue timeout -> Pixelmas next (retry in " .. tostring(errCd) .. "s)", errCd)
             return false
         end
         return true
@@ -1717,10 +1940,14 @@ local function triggerRaidFailureCooldown(failedBoss, failedDiff, reason)
     RAID_STATE.ActiveBoss = nil
     RAID_STATE.ActiveDiff = nil
 
+    local runToken = RUNTIME.RunToken
     task.defer(function()
+        if not RUNTIME.Running or runToken ~= RUNTIME.RunToken then return end
         if REMOTES.Revive then pcall(function() REMOTES.Revive:InvokeServer("giveup") end) end
         task.wait(0.5)
-        if REMOTES.Raid then pcall(function() REMOTES.Raid:InvokeServer("back") end) end
+        if RUNTIME.Running and runToken == RUNTIME.RunToken and REMOTES.Raid then
+            pcall(function() REMOTES.Raid:InvokeServer("back") end)
+        end
     end)
 end
 
@@ -1783,7 +2010,12 @@ local function attachRaidListeners()
                     STATE.LastRaid = label
                 end
                 scanTableForRareDrops(data, finishedBoss, finishedDiff)
-                task.delay(1.5, function() if REMOTES.Raid then pcall(function() REMOTES.Raid:InvokeServer("back") end) end end)
+                local runToken = RUNTIME.RunToken
+                task.delay(1.5, function()
+                    if RUNTIME.Running and runToken == RUNTIME.RunToken and REMOTES.Raid then
+                        pcall(function() REMOTES.Raid:InvokeServer("back") end)
+                    end
+                end)
             else
                 triggerRaidFailureCooldown(finishedBoss, finishedDiff, tostring(data.result or "defeat"))
             end
@@ -1816,6 +2048,11 @@ local function attachRaidListeners()
 end
 
 local function processRaidWorkers()
+    local lobbyStartWorker = completedWorker("RaidLobbyStart")
+    if lobbyStartWorker and not lobbyStartWorker.Ok then
+        STATE.LastAction = "Raid lobby start request failed: " .. safeText(lobbyStartWorker.Result)
+    end
+
     local startWorker = completedWorker("RaidStart")
     if not startWorker then return end
     local res = startWorker.Result
@@ -1859,9 +2096,9 @@ local function runPixelmasRaid(data, worldReady, power, infiniteActive)
         if lobbyAge > (tonumber(CONFIG.Pixelmas.LobbyTimeout) or 15) then
             RAID_STATE.InLobby = false; RAID_STATE.BusyUntil = now + 3
             launchWorker("RaidLeave", function() return REMOTES.Raid:InvokeServer("leave") end, {})
-        elseif lobbyAge >= 1.2 and (now - (RAID_STATE.LastLobbyStartTry or 0)) >= 1.5 then
+        elseif lobbyAge >= 1.2 and not WORKERS.RaidLobbyStart and (now - (RAID_STATE.LastLobbyStartTry or 0)) >= 1.5 then
             RAID_STATE.LastLobbyStartTry = now
-            task.spawn(function() pcall(function() REMOTES.Raid:InvokeServer("start") end) end)
+            launchWorker("RaidLobbyStart", function() return REMOTES.Raid:InvokeServer("start") end, {Mode = "lobby_start"})
         end
         STATE.LastPixelmas = "in lobby"; return true
     end
@@ -1871,7 +2108,9 @@ local function runPixelmasRaid(data, worldReady, power, infiniteActive)
         return false
     end
     if now < math.max((PIXELMAS_STATE.LastEndTick or 0) + (CONFIG.Pixelmas.LoopDelay or 2.0), RAID_STATE.BusyUntil or 0) then return false end
-    if worldReady ~= true and not infiniteActive then return false end
+    if worldReady == false and not infiniteActive and (RAID_STATE.InRaid or BOSS_RUSH_STATE.InRush) then
+        return false
+    end
 
     local currentPower = tonumber(power) or (LocalPlayer and tonumber(LocalPlayer:GetAttribute("Power"))) or 0
     local reqPower = tonumber(CONFIG.Pixelmas.MinPower) or 35000
@@ -1881,7 +2120,7 @@ local function runPixelmasRaid(data, worldReady, power, infiniteActive)
     end
 
     local bossKey = CONFIG.Pixelmas.BossKey or "krampus"
-    local diff = 1 -- Strictly Difficulty 1 only
+    local diff = 1
     RAID_STATE.BusyUntil = now + (tonumber(CONFIG.Pixelmas.StartTimeout) or 14.0)
     if launchWorker("RaidStart", function()
         local res = REMOTES.Raid:InvokeServer("create", diff, bossKey)
@@ -1952,9 +2191,9 @@ local function runAutoRaid(data, worldReady, power, infiniteActive)
         if lobbyAge > (tonumber(CONFIG.Raid.LobbyTimeout) or 15) then
             RAID_STATE.InLobby = false; RAID_STATE.BusyUntil = now + 3
             launchWorker("RaidLeave", function() return REMOTES.Raid:InvokeServer("leave") end, {})
-        elseif lobbyAge >= 1.2 and (now - (RAID_STATE.LastLobbyStartTry or 0)) >= 1.5 then
+        elseif lobbyAge >= 1.2 and not WORKERS.RaidLobbyStart and (now - (RAID_STATE.LastLobbyStartTry or 0)) >= 1.5 then
             RAID_STATE.LastLobbyStartTry = now
-            task.spawn(function() pcall(function() REMOTES.Raid:InvokeServer("start") end) end)
+            launchWorker("RaidLobbyStart", function() return REMOTES.Raid:InvokeServer("start") end, {Mode = "lobby_start"})
         end
         STATE.LastRaid = "in lobby"; return true
     end
@@ -2811,7 +3050,7 @@ local function processCrestWorker()
 end
 
 -- ============================================================================
--- AWAKENING / EVOLVE (6★+ ONLY)
+-- AWAKENING / EVOLVE (5★ allowed if account has NO 6★ yet)
 -- ============================================================================
 local function invokeEvolveHero(key)
     if CONFIG.Evolve.AutoCraftMedals then
@@ -2834,7 +3073,8 @@ local function runAutoEvolve(data, targetTeam)
     if not CONFIG.Evolve.Enabled or not REMOTES.Evolve or WORKERS.Evolve or WORKERS.Summon or clockNow() < RUNTIME.LastEvolveAt then return false end
     local equippedList = (type(data.team) == "table" and #data.team > 0) and data.team or targetTeam
     local candidates = CONFIG.Evolve.OnlyTopTeam and (equippedList or {}) or collectHeroKeys(data)
-    local minStars = tonumber(CONFIG.Evolve.MinStars) or 6
+    local hasSix = hasAnySixStar(data)
+    local minStars = (CONFIG.Evolve.AllowFiveStarIfNoSixStar and not hasSix) and 5 or (tonumber(CONFIG.Evolve.MinStars) or 6)
     local ordered, seen = {}, {}
     for _, key in ipairs(equippedList or {}) do
         if type(key) == "string" and not seen[key] and getStarRank(key, data) >= minStars then seen[key] = true; ordered[#ordered + 1] = key end
@@ -2848,7 +3088,7 @@ local function runAutoEvolve(data, targetTeam)
             local res = invokeEvolveHero(key)
             if type(res) == "table" and res.ok == true then return {ok = true, Key = key, Res = res} end
         end
-        return {ok = false, Checked = #ordered}
+        return {ok = false, Checked = #ordered, MinStars = minStars}
     end, {EligibleCount = #ordered, MinStars = minStars}) then
         RUNTIME.LastEvolveAt = clockNow() + CONFIG.Evolve.RetryDelay; return true
     end
@@ -2864,13 +3104,14 @@ local function processEvolveWorker(data)
         STATE.LastEvolve = "awakened " .. safeText(key) .. " (" .. tostring(getStarRank(key, getData() or data)) .. "★)"
         RUNTIME.LastEvolveAt = clockNow() + 3
     else
-        STATE.LastEvolve = "checked " .. tostring(type(response) == "table" and response.Checked or 0) .. " 6★+ hero(es) — none ready"
+        local ms = tostring(type(response) == "table" and response.MinStars or (worker.Meta and worker.Meta.MinStars) or 6)
+        STATE.LastEvolve = "checked " .. tostring(type(response) == "table" and response.Checked or 0) .. " " .. ms .. "★+ hero(es) — none ready"
         RUNTIME.LastEvolveAt = clockNow() + CONFIG.Evolve.RetryDelay
     end
 end
 
 -- ============================================================================
--- KITCHEN / RAMEN (Fixed: MealById / Meals + CanCook)
+-- KITCHEN / RAMEN
 -- ============================================================================
 local function findBestRamenPlan(data)
     local ramenMod = MODULES.Ramen
@@ -2962,7 +3203,7 @@ local function processRamenWorker()
 end
 
 -- ============================================================================
--- PETS & EGGS (Fixed: BagCap, dropped numeric mapEggs)
+-- PETS & EGGS
 -- ============================================================================
 local function petRarity(petInfo)
     if type(petInfo) ~= "table" then return 0 end
@@ -3066,8 +3307,14 @@ local function runAutoPets(data)
                 if canAttemptPetEquip(slot, bestNew.Id) then
                     if launchWorker("Pet", function()
                         local ok, res = pcall(function() return REMOTES.Pet:InvokeServer("equip", bestNew.Id, slot) end)
-                        if not ok or type(res) ~= "table" or res.ok ~= true then ok, res = pcall(function() return REMOTES.Pet:InvokeServer("equip", bestNew.Id) end) end
-                        SESSION_PET_SLOTS[slot] = bestNew.Id; SESSION_PET_EQUIP_COOLDOWN[slot] = clockNow(); return res
+                            if not ok or type(res) ~= "table" or res.ok ~= true then
+                            ok, res = pcall(function() return REMOTES.Pet:InvokeServer("equip", bestNew.Id) end)
+                        end
+                        if ok and type(res) == "table" and res.ok == true then
+                            SESSION_PET_SLOTS[slot] = bestNew.Id
+                            SESSION_PET_EQUIP_COOLDOWN[slot] = clockNow()
+                        end
+                        return res
                     end, {Action = "equip", Slot = slot, PetId = bestNew.Id, Kind = bestNew.Kind}) then RUNTIME.LastPetAt = clockNow() + CONFIG.Pets.RetryDelay; return true end
                 end
             else
@@ -3078,10 +3325,18 @@ local function runAutoPets(data)
                     for s = 1, maxSlots do if SESSION_PET_SLOTS[s] == weakestEq.Id then swapSlot = s; break end end
                     if canAttemptPetEquip(swapSlot, bestNew.Id) then
                         if launchWorker("Pet", function()
-                            pcall(function() REMOTES.Pet:InvokeServer("unequip", weakestEq.Id) end); task.wait(0.15)
+                            pcall(function() REMOTES.Pet:InvokeServer("unequip", weakestEq.Id) end)
+                            SESSION_PET_SLOTS[swapSlot] = nil -- wait for server-confirmed state before caching a replacement
+                            task.wait(0.15)
                             local ok, res = pcall(function() return REMOTES.Pet:InvokeServer("equip", bestNew.Id, swapSlot) end)
-                            if not ok or type(res) ~= "table" or res.ok ~= true then ok, res = pcall(function() return REMOTES.Pet:InvokeServer("equip", bestNew.Id) end) end
-                            SESSION_PET_SLOTS[swapSlot] = bestNew.Id; SESSION_PET_EQUIP_COOLDOWN[swapSlot] = clockNow(); return res
+                            if not ok or type(res) ~= "table" or res.ok ~= true then
+                                ok, res = pcall(function() return REMOTES.Pet:InvokeServer("equip", bestNew.Id) end)
+                            end
+                            if ok and type(res) == "table" and res.ok == true then
+                                SESSION_PET_SLOTS[swapSlot] = bestNew.Id
+                                SESSION_PET_EQUIP_COOLDOWN[swapSlot] = clockNow()
+                            end
+                            return res
                         end, {Action = "swap", Slot = swapSlot, OldPet = weakestEq.Id, PetId = bestNew.Id, Kind = bestNew.Kind}) then RUNTIME.LastPetAt = clockNow() + CONFIG.Pets.RetryDelay; return true end
                     end
                 end
@@ -3168,10 +3423,12 @@ end
 -- ============================================================================
 local function initialize()
     if RUNTIME.Initialized then
+        setupAntiAfk(); applyLowLagMode()
         refreshOptionalModules(); refreshOptionalRemotes(); attachRaidListeners(); return true
     end
     if not game:IsLoaded() then return false end
     setupAntiAfk()
+    applyLowLagMode()
     local client, shared = getChild(ReplicatedStorage, "Client"), getChild(ReplicatedStorage, "Shared")
     if not client or not shared then setError("Initialization waiting: ReplicatedStorage.Client/Shared not ready"); return false end
     local ui, uiErr = requireModule(client, "UI"); if not ui then setError("Summon initialization: " .. safeText(uiErr)); return false end; MODULES.UI = ui
@@ -3252,7 +3509,6 @@ local function runFarmScheduler(data, teamConfirmed, tutorialActive, targetTeam)
     end
     local infiniteActive = (worldReady == false and not specialActive)
 
-    -- Finish / exit any active Story session first
     if storyActive then
         runStory(data, worldReady, power, infiniteActive, needsGear)
         return
@@ -3264,7 +3520,7 @@ local function runFarmScheduler(data, teamConfirmed, tutorialActive, targetTeam)
         if runStory(data, worldReady, power, infiniteActive, true) then return end
     end
 
-    -- 1ST PRIORITY: Boss Rush (80k+, 1-10 auto-continue, win = 1h wait, defeat = never retry)
+    -- 1ST PRIORITY: Boss Rush (80k+, continue ONLY on rushwin, clean handoff to Pixelmas)
     if not needsGear and not raidActive and runBossRush(data, worldReady, power, infiniteActive) then return end
 
     -- 2ND PRIORITY: Pixelmas / Krampus Raid (35k+, Diff 1 ONLY, defeat = 10m retry)
@@ -3331,6 +3587,7 @@ local function start()
     if RUNTIME.Running then return end
     RUNTIME.Running = true; STATE.Running = true; RUNTIME.RunToken = RUNTIME.RunToken + 1
     local token = RUNTIME.RunToken
+    logEvent("INFO", "Automation started")
     task.spawn(function()
         while RUNTIME.Running and token == RUNTIME.RunToken do
             local ok, err = pcall(runCycle)
@@ -3343,12 +3600,33 @@ end
 
 local function stop()
     RUNTIME.Running = false; STATE.Running = false; RUNTIME.RunToken = RUNTIME.RunToken + 1
-    for i = #CONNECTIONS, 1, -1 do pcall(function() CONNECTIONS[i]:Disconnect() end); CONNECTIONS[i] = nil end
-    RAID_STATE.ListenersAttached = false; STATE.LastAction = "Stopped"
+    logEvent("INFO", "Automation stopped")
+    for i = #CONNECTIONS, 1, -1 do
+        pcall(function() CONNECTIONS[i]:Disconnect() end)
+        CONNECTIONS[i] = nil
+    end
+    table.clear(WORKERS)
+    table.clear(ORPHANED_SUMMONS)
+    table.clear(RAID_STATE.TeamUnits)
+    table.clear(SESSION_PET_SLOTS)
+    table.clear(SESSION_PET_EQUIP_COOLDOWN)
+    table.clear(SESSION_LOCKED_PETS)
+    RUNTIME.AntiAfkConnected = false
+    RUNTIME.LowLagApplied = false
+    RAID_STATE.ListenersAttached = false
+    RAID_STATE.InRaid = false; RAID_STATE.InLobby = false
+    BOSS_RUSH_STATE.InRush = false
+    FARM_STATE.StoryRun = nil; FARM_STATE.StoryStartPending = false; FARM_STATE.StoryLeavePending = false
+    STATE.LastAction = "Stopped"
 end
 
-local function getLogs() return {} end
-local function dumpLogs() return "" end
+local function getLogs()
+    local copy = {}
+    for i, line in ipairs(LOG_BUFFER) do copy[i] = line end
+    return copy
+end
+
+local function dumpLogs() return table.concat(LOG_BUFFER, "\n") end
 local function clearLogs() table.clear(LOG_BUFFER) end
 
 local function status()
@@ -3380,7 +3658,10 @@ local function status()
         LastRevive = STATE.LastRevive, LastGear = STATE.LastGear, LastReforge = STATE.LastReforge,
         LastCrest = STATE.LastCrest, LastEvolve = STATE.LastEvolve, LastRamen = STATE.LastRamen,
         LastPet = STATE.LastPet, LastAuction = STATE.LastAuction, LastError = STATE.LastError,
-        LogEntries = 0,
+        LogEntries = #LOG_BUFFER,
+        NoRender = RUNTIME.NoRenderStatus,
+        GraphicsQuality = RUNTIME.GraphicsQualityStatus,
+        FPSCap = RUNTIME.FPSCapStatus,
         BossRush = STATE.LastBossRush,
         Pixelmas = STATE.LastPixelmas,
         Raid = STATE.LastRaid,
@@ -3392,7 +3673,8 @@ end
 
 GEN.RollBrawlHeadless = {
     Start = start, Stop = stop, Status = status, Logs = getLogs, Dump = dumpLogs,
-    DumpModules = dumpModulesToFile, ClearLogs = clearLogs, Config = CONFIG, Version = VERSION,
+    DumpModules = dumpModulesToFile, ClearLogs = clearLogs, Set3D = set3DRendering,
+    Config = CONFIG, Version = VERSION,
 }
 
 if CONFIG.AutoStart then task.defer(start) end
