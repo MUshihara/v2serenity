@@ -40,7 +40,6 @@ local StarterGui = game:GetService("StarterGui")
 
 local LocalPlayer = Players.LocalPlayer
 if not LocalPlayer then
-    warn("[MarketSniper] LocalPlayer is unavailable.")
     return
 end
 
@@ -64,8 +63,9 @@ local function isRunning()
         and ENV.__CHOPTREE_MARKET_SNIPER_STOP ~= true
 end
 
-local function log(message)
-    print("[MarketSniper] " .. tostring(message))
+-- Console/file logging intentionally disabled for the final build.
+local function log(_message)
+    -- No console output.
 end
 
 local function notify(message)
@@ -301,6 +301,8 @@ local function moveNearMarket()
 end
 
 -- Rendering reduction is local; this does not disable script execution.
+-- Console logging is disabled in this final release; important state changes
+-- are surfaced only through on-screen notifications.
 local renderingDisabled = false
 pcall(function()
     RunService:Set3dRenderingEnabled(false)
