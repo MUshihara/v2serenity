@@ -1,6 +1,17 @@
 --[[
     ROLL BRAWL / ANIME PIXEL LEGENDS - UNIFIED HEADLESS FARM
-    Version: 4.10
+    Version: 4.14-nonstop-standard
+      - MERGED: Validated standalone Standard summon pacing & "Summoning too fast" backoff
+      - FIX: Automatically request each account's maximum entitled battle speed (2x free or 3x with pass)
+      - FIX: Re-check server speed and local battle clock without bypassing entitlement validation
+      - FIX: Expose entitled/current/requested battle speed in Status()
+      - FIX: Force all automated paid/free pulls through the Standard summon path (no limited banner IDs)
+      - FIX: Remove summon cooldowns, power/star gates, and tutorial blocking for nonstop Standard summoning
+      - FIX: Match the game's Standard summon UI arguments (BannerId=nil, live featured target, live tier selection)
+      - FIX: Do not send the invalid hard-coded "normal" tier ID when the UI's normal tier is nil
+      - FIX: Expose summon preflight, request, and server refusal details in Status()/Logs
+      - FIX: Add two clearly labeled Discord webhook URL configuration fields
+      - FIX: Use x1 Standard pulls when configured gem-spending batches are unaffordable
       - FIX: Bounded rare-drop alert cache and prevented duplicate summon retries while a request is unresolved
       - FIX: Track/clean anti-AFK, VFX, and raid event connections; invalidate stale worker results on Stop
       - FIX: Handle newly spawned VFX without recurring full Workspace scans
@@ -17,8 +28,12 @@
         5. Infinite Lobby
 ]]
 
-local VERSION = "4.10"
+local VERSION = "4.14-nonstop-standard"
 local GEN = (type(getgenv) == "function" and getgenv()) or _G
+
+if type(GEN.StandaloneSummonTest) == "table" and type(GEN.StandaloneSummonTest.Stop) == "function" then
+    pcall(GEN.StandaloneSummonTest.Stop)
+end
 
 if type(GEN.RollBrawlHeadless) == "table" and type(GEN.RollBrawlHeadless.Stop) == "function" then
     pcall(GEN.RollBrawlHeadless.Stop)
@@ -26,11 +41,9 @@ end
 
 local CONFIG = {
     AutoStart = true,
-    LoopDelay = 4.5,
+    LoopDelay = 0.5,
     AntiAFK = true,
 
-    -- Low-Lag fallback. True 3D no-render is protected by RobloxScriptSecurity
-    -- and did not disable rendering in the tested client, so it is not advertised.
     Performance = {
         Enabled = true,
         Disable3DRendering = false,
@@ -56,19 +69,17 @@ local CONFIG = {
         ResumeInfiniteIfPaused = true,
     },
 
-    -- Secret Boss (disabled until exact remote signature is confirmed)
     SecretBoss = {
         Enabled = false,
     },
 
-    -- 1ST PRIORITY: Boss Rush (80k power, 1-10 continue ONLY on rushwin)
     BossRush = {
         Enabled = true,
         RushId = "bijuu",
         MinPower = 80000,
         WinCooldownSeconds = 3600,
-        LoseCooldownSeconds = 900,  -- Re-enter after 15m instead of permanent lockout
-        ErrorCooldownSeconds = 60,  -- Prevents instant reset/re-entry loops
+        LoseCooldownSeconds = 900,
+        ErrorCooldownSeconds = 60,
         DisableOnLose = false,
         RetryDelay = 10,
         StartTimeout = 18.0,
@@ -76,7 +87,6 @@ local CONFIG = {
         ContinuePollDelay = 3.0,
     },
 
-    -- 2ND PRIORITY: Pixelmas / Krampus Raid (35k power, Diff 1 only, defeat -> 10m retry)
     Pixelmas = {
         Enabled = true,
         BossKey = "krampus",
@@ -90,7 +100,6 @@ local CONFIG = {
         ClaimDelay = 20,
     },
 
-    -- NORMAL RAIDS: Kept in script, disabled while Pixelmas is active
     Raid = {
         Enabled = false,
         Boss = "rb_twin",
@@ -214,23 +223,27 @@ local CONFIG = {
     },
 
     Battle = {
-        FreeSpeed = 2,
+        AutoMaxEntitledSpeed = true,
+        MaxPreferredSpeed = 3,
+        SpeedRetrySeconds = 30,
         AutoAbilities = true,
     },
 
     Summon = {
         Enabled = true,
-        BannerId = nil,
-        FallbackToStandard = true,
-        StopAtPower = 30000,
-        KeepSummoningUntilSixStar = true,
+        -- Standard-only policy: automated pulls always send bannerId=nil.
+        StandardOnly = true,
         SpendAllNormalGems = true,
         UseDailyFreePull = true,
         PullSizes = {50, 10},
-        RetryAfterSuccess = 3,
-        RetryAfterFailure = 5,
-        RetryAfterAmbiguous = 2,
-        RetryWhenShort = 6,
+        -- Pacing matched to server cadence and "Summoning too fast" rate limit.
+        RetryAfterSuccess = 1.0,
+        DelayAfterAccepted = 1.0,
+        RateLimitBackoff = 1.1,
+        DefaultRetryDelay = 0.6,
+        RetryAfterFailure = 0.6,
+        RetryAfterAmbiguous = 0.25,
+        RetryWhenShort = 0.25,
         RequestTimeout = 12,
         AmbiguousGrace = 20,
         WatchdogPoll = 3,
@@ -263,9 +276,8 @@ local CONFIG = {
 
     Notify = {
         Enabled = true,
-        -- Set these in getgenv() at runtime instead of embedding webhook secrets here.
-        SummonWebhookURL = "",
-        DropWebhookURL = "",
+        SummonWebhookURL = "https://discord.com/api/webhooks/1581495781129715872/Kf9x7Lr-yi76kdnWdQCWx5ehsukmp6bUJWNiwBhk64Oc3ffhl_SzoBHqycv7A772zDEx",
+        DropWebhookURL = "https://discord.com/api/webhooks/1582555075421671494/E2zxlM1BcTE97ihP6BJHPMOfd9pbiWVY18NaMvIHH3brfeU-xoIeFFJ38XYm9alDPng6",
     },
 }
 
@@ -287,6 +299,11 @@ local RUNTIME = {
     NoRenderStatus = "not supported by tested client",
     GraphicsQualityStatus = "not tested",
     FPSCapStatus = "not tested",
+    EntitledBattleSpeed = nil, LastRequestedBattleSpeed = nil,
+    BattleSpeedDecision = "waiting for player data",
+    StandardSummonTierId = nil, StandardSummonFeatured = nil,
+    LastSummonRequestAt = 0, LastSummonResult = "not attempted",
+    TotalSummonAttempts = 0, TotalSummonAccepted = 0, TotalSummonRejected = 0, TotalSummonRateLimited = 0,
     NextCode = 1, TutorialNextTry = 0, MaintenanceIndex = 1,
 }
 
@@ -386,8 +403,6 @@ local function dumpModulesToFile()
     return content
 end
 
--- Set3dRenderingEnabled is marked RobloxScriptSecurity. In the tested executor,
--- pcall returned success but the 3D scene remained visible. Do not claim this worked.
 local function set3DRendering(enabled)
     RUNTIME.NoRenderStatus = "unsupported: protected engine API; call was not attempted"
     return false, RUNTIME.NoRenderStatus
@@ -422,8 +437,6 @@ local function applyLowLagMode()
     if not perf or not perf.Enabled or RUNTIME.LowLagApplied then return end
     RUNTIME.LowLagApplied = true
 
-    -- True no-render is unavailable in the tested client. Use supported low-graphics
-    -- and frame-cap fallbacks instead of a fake white ScreenGui overlay.
     RUNTIME.NoRenderStatus = "unavailable: Set3dRenderingEnabled is protected and had no visual effect"
 
     local qualityOk, qualityApplied = pcall(function()
@@ -448,7 +461,6 @@ local function applyLowLagMode()
 
     if perf.DisableParticles then
         pcall(function()
-            -- One initial pass for existing instances; newly spawned VFX are handled by one event listener.
             for _, obj in ipairs(workspace:GetDescendants()) do disablePerformanceInstance(obj) end
             trackConnection(workspace.DescendantAdded:Connect(disablePerformanceInstance))
         end)
@@ -518,6 +530,18 @@ end
 local function findRemote(name, className)
     local remotes = getChild(ReplicatedStorage, "Remotes")
     local remote = getChild(remotes, name)
+    if not remote and remotes then
+        local lowerTarget = string.lower(tostring(name))
+        for _, child in ipairs(remotes:GetChildren()) do
+            if string.find(string.lower(child.Name), lowerTarget, 1, true) then
+                remote = child
+                break
+            end
+        end
+    end
+    if not remote then
+        remote = ReplicatedStorage:FindFirstChild(name, true)
+    end
     if not remote then return nil end
     if className and not remote:IsA(className) then return nil end
     return remote
@@ -585,7 +609,7 @@ local function refreshOptionalRemotes()
 end
 
 local function getData()
-    if not MODULES.UI then return nil end
+    if not MODULES.UI or type(MODULES.UI.Data) ~= "function" then return nil end
     local ok, data = pcall(function() return MODULES.UI.Data() end)
     if ok and type(data) == "table" then return data end
     return nil
@@ -878,17 +902,53 @@ end
 
 local function ensureBattleSettings(data)
     if not REMOTES.Setting then return end
+
     local defs = MODULES.Defs
-    if CONFIG.Battle.FreeSpeed and type(defs.MaxSpeed) == "function" then
+    if CONFIG.Battle.AutoMaxEntitledSpeed and type(defs) == "table"
+        and type(defs.MaxSpeed) == "function" then
         local ok, maxSpeed = pcall(defs.MaxSpeed, data)
-        if ok and (tonumber(maxSpeed) or 1) >= CONFIG.Battle.FreeSpeed then
-            local current = MODULES.Clock and tonumber(MODULES.Clock.speed) or tonumber(data.speed)
-            if current ~= CONFIG.Battle.FreeSpeed and clockNow() >= RUNTIME.LastSpeedAt then
-                RUNTIME.LastSpeedAt = clockNow() + 60
-                pcall(function() REMOTES.Setting:FireServer("speed", CONFIG.Battle.FreeSpeed) end)
+        local entitled = ok and tonumber(maxSpeed) or nil
+        local configuredCap = math.floor(tonumber(CONFIG.Battle.MaxPreferredSpeed) or 3)
+
+        if entitled then
+            entitled = math.floor(entitled)
+            local desired = math.clamp(entitled, 1, math.max(1, configuredCap))
+            RUNTIME.EntitledBattleSpeed = desired
+
+            if desired >= 2 then
+                local savedSpeed = tonumber(data and data.speed)
+                local localSpeed = MODULES.Clock and tonumber(MODULES.Clock.speed) or nil
+                local needsApply = savedSpeed ~= desired
+                if localSpeed ~= nil and localSpeed ~= desired then
+                    needsApply = true
+                end
+
+                if needsApply and clockNow() >= RUNTIME.LastSpeedAt then
+                    RUNTIME.LastSpeedAt = clockNow() + math.max(5, tonumber(CONFIG.Battle.SpeedRetrySeconds) or 30)
+                    RUNTIME.LastRequestedBattleSpeed = desired
+                    local sent, sendErr = pcall(function()
+                        REMOTES.Setting:FireServer("speed", desired)
+                    end)
+                    if sent then
+                        RUNTIME.BattleSpeedDecision = "requested " .. tostring(desired) .. "x (account maximum)"
+                        logEvent("INFO", "Requested entitled battle speed " .. tostring(desired) .. "x")
+                    else
+                        RUNTIME.BattleSpeedDecision = "request failed for " .. tostring(desired) .. "x: " .. safeText(sendErr)
+                        logEvent("WARN", RUNTIME.BattleSpeedDecision)
+                    end
+                elseif not needsApply then
+                    RUNTIME.BattleSpeedDecision = "already at " .. tostring(desired) .. "x (account maximum)"
+                else
+                    RUNTIME.BattleSpeedDecision = "waiting to retry " .. tostring(desired) .. "x request"
+                end
+            else
+                RUNTIME.BattleSpeedDecision = "account maximum is " .. tostring(desired) .. "x; no 2x/3x request"
             end
+        else
+            RUNTIME.BattleSpeedDecision = "could not read account speed entitlement"
         end
     end
+
     if CONFIG.Battle.AutoAbilities and data.auto ~= true and clockNow() >= RUNTIME.LastAutoAt then
         RUNTIME.LastAutoAt = clockNow() + 60
         pcall(function() REMOTES.Setting:FireServer("auto", true) end)
@@ -956,7 +1016,7 @@ local function teamNeedsGear(data, targetTeam)
 end
 
 -- ============================================================================
--- WEBHOOKS (SUMMON vs RARE RAID / GLACIER LEASH DROP)
+-- WEBHOOKS
 -- ============================================================================
 local function requestFunction()
     local requestFn = GEN and (GEN.request or GEN.http_request)
@@ -969,7 +1029,9 @@ end
 local function isValidWebhook(url)
     return type(url) == "string"
         and url ~= ""
-        and not string.find(url, "REPLACE_WITH_", 1, true)
+        and not string.find(url, "PASTE_", 1, true)
+        and not string.find(url, "REPLACE_", 1, true)
+        and not string.find(url, "YOUR_", 1, true)
         and string.find(url, "https://", 1, true) == 1
 end
 
@@ -1121,7 +1183,7 @@ local function scanTableForRareDrops(tbl, bossKey, diff, seen)
 end
 
 -- ============================================================================
--- SUMMON & TUTORIAL LOGIC
+-- SUMMON & TUTORIAL LOGIC (NONSTOP STANDARD ONLY WITH RATE-LIMIT PACING)
 -- ============================================================================
 local function heroKeyFromResult(item)
     if type(item) == "string" then
@@ -1186,17 +1248,6 @@ local function summonInventoryFingerprint(data)
     return tostring(ownedCount) .. ":" .. tostring(dupeTotal) .. ":" .. tostring(evoCount)
 end
 
-local function detachSummonWorker(worker, reason, retryDelay)
-    if not worker then return end
-    worker.Detached = true
-    worker.DetachReason = reason
-    ORPHANED_SUMMONS[#ORPHANED_SUMMONS + 1] = worker
-    while #ORPHANED_SUMMONS > 50 do table.remove(ORPHANED_SUMMONS, 1) end
-    if WORKERS.Summon == worker then WORKERS.Summon = nil end
-    STATE.LastSummon = reason
-    RUNTIME.LastSummonAt = clockNow() + (retryDelay or CONFIG.Summon.RetryAfterFailure)
-end
-
 local function processOrphanedSummons(data)
     for index = #ORPHANED_SUMMONS, 1, -1 do
         local worker = ORPHANED_SUMMONS[index]
@@ -1213,59 +1264,87 @@ local function processOrphanedSummons(data)
     end
 end
 
-local function startSummon(count, bannerId, isFree, featured, tierId, cost, data)
+local function getStandardSummonOptions()
+    local bannerUI = MODULES.BannerUI
+    local defs = MODULES.Defs
+    local tierId, tier, featured = nil, nil, nil
+
+    if type(bannerUI) == "table" then
+        if type(bannerUI.TierId) == "function" then
+            local ok, value = pcall(bannerUI.TierId)
+            if ok then tierId = value end
+        end
+        if type(bannerUI.Tier) == "function" then
+            local ok, value = pcall(bannerUI.Tier)
+            if ok and type(value) == "table" then tier = value end
+        end
+        if type(bannerUI.FeaturedNow) == "function" then
+            local ok, value = pcall(bannerUI.FeaturedNow)
+            if ok then featured = value end
+        end
+    end
+
+    if tier == nil and tierId ~= nil and type(defs) == "table" and type(defs.Tier) == "function" then
+        local ok, value = pcall(defs.Tier, tierId)
+        if ok and type(value) == "table" then tier = value end
+    end
+
+    RUNTIME.StandardSummonTierId = tierId
+    RUNTIME.StandardSummonFeatured = featured
+    return tierId, tier, featured
+end
+
+local function startSummon(count, isFree, tierId, featured, cost, data)
+    -- Standard pool only: bannerId is always nil.
+    local bannerId = nil
     local paidFlag = isFree and "free" or nil
+    local tierArg = (not isFree) and tierId or nil
     local startedAt = clockNow()
-    local label = bannerId and ("Banner " .. bannerId) or "Standard"
+    local label = isFree and "FREE" or "Standard"
+    RUNTIME.TotalSummonAttempts = RUNTIME.TotalSummonAttempts + 1
+
     local meta = {
-        Count = count, BannerId = bannerId, IsFree = isFree, Cost = cost or 0,
+        Count = count, BannerId = nil, IsFree = isFree, Cost = cost or 0,
+        TierId = tierArg, Featured = featured,
         GemsBefore = tonumber(data and data.gems),
         InventoryBefore = summonInventoryFingerprint(data or {}),
         HighStarSnapshot = ownedHeroStarSnapshot(data or {}),
         StartedAt = startedAt, LastWatchAt = startedAt, TimedOut = false,
     }
     local started = launchWorker("Summon", function()
-        local rollTierId = (not isFree and not bannerId) and tierId or nil
-        return REMOTES.Roll:InvokeServer(count, bannerId, paidFlag, featured, rollTierId)
+        local roll = REMOTES.Roll
+        if roll:IsA("RemoteFunction") then
+            return roll:InvokeServer(count, bannerId, paidFlag, featured, tierArg)
+        elseif roll:IsA("RemoteEvent") then
+            roll:FireServer(count, bannerId, paidFlag, featured, tierArg)
+            return { ok = true, msg = "RemoteEvent fired" }
+        end
+        error("Unsupported Roll class: " .. roll.ClassName)
     end, meta)
-    if not started then return end
-    RUNTIME.LastSummonAt = startedAt + CONFIG.Summon.RetryAfterSuccess
+    if not started then
+        STATE.LastSummon = "not started: farm worker is not running or another summon is pending"
+        STATE.SummonDecision = STATE.LastSummon
+        RUNTIME.LastSummonResult = STATE.LastSummon
+        return false
+    end
+    RUNTIME.LastSummonRequestAt = startedAt
+    RUNTIME.LastSummonResult = "request sent; awaiting server response"
     STATE.LastAction = isFree and ("Daily free " .. label .. " summon requested") or (label .. " x" .. tostring(count) .. " summon requested")
     STATE.LastSummon = "request in flight (" .. label .. ")"
-end
-
-local function resolveBannerCost(data, count, bannerId, tier)
-    local defs = MODULES.Defs
-    if bannerId then
-        local bObj = defs and type(defs.BannerById) == "table" and defs.BannerById[bannerId] or nil
-        if type(bObj) == "table" and tonumber(bObj.rollCost) then
-            return math.ceil((count / 10) * tonumber(bObj.rollCost)), "BannerById.rollCost"
-        end
-        return count * (tonumber(CONFIG.Summon.StandardGemCostPerPullFallback) or 100), "banner_scaled_fallback"
-    end
-    if defs and type(defs.SummonCost) == "function" then
-        local ok, value = pcall(defs.SummonCost, data, count, nil, tier)
-        local cost = ok and tonumber(value) or nil
-        if cost and cost > 0 then
-            if count > 10 and cost < count * 50 then
-                cost = math.ceil((count / 10) * cost)
-            end
-            return cost, "Defs.SummonCost(standard)"
-        end
-    end
-    return count * (tonumber(CONFIG.Summon.StandardGemCostPerPullFallback) or 100), "fallback"
-end
-
-local function isBannerAvailable(bannerId)
-    if not bannerId then return false end
-    local defs = MODULES.Defs
-    if not defs or type(defs.BannerById) ~= "table" or type(defs.BannerById[bannerId]) ~= "table" then return false end
-    if defs.BannerById[bannerId].disabled == true then return false end
-    if type(defs.BannerLive) == "function" then
-        local ok, live = pcall(defs.BannerLive, bannerId, serverTavernNow())
-        if ok and type(live) == "boolean" then return live end
-    end
+    STATE.SummonDecision = "Nonstop Standard x" .. tostring(count) .. "; waiting for server response"
+    logEvent("INFO", string.format("Standard summon request sent: count=%s free=%s tier=%s gemsBefore=%s", tostring(count), tostring(isFree), tostring(tierArg), tostring(meta.GemsBefore)))
     return true
+end
+
+local function resolveStandardSummonCost(data, count, tier)
+    local defs = MODULES.Defs
+    if defs and type(defs.SummonCost) == "function" then
+        local ok, value = pcall(defs.SummonCost, data, count, nil, tier, nil)
+        local cost = ok and tonumber(value) or nil
+        if cost and cost > 0 then return cost, "Defs.SummonCost(Standard UI arguments)" end
+        if not ok then logEvent("WARN", "Standard SummonCost error: " .. safeText(value)) end
+    end
+    return count * (tonumber(CONFIG.Summon.StandardGemCostPerPullFallback) or 100), "Standard fallback"
 end
 
 local function tutorialIsActive(data)
@@ -1368,71 +1447,84 @@ local function getTeamPower(data)
     return nil
 end
 
-local function runSummon(data, tutorialActive)
-    if tutorialActive then STATE.SummonDecision = "Waiting for tutorial completion"; return end
-    if not CONFIG.Summon.Enabled then STATE.SummonDecision = "Disabled"; return end
-
-    local power = getTeamPower(data)
-    local hasSix = hasAnySixStar(data)
-    if CONFIG.Summon.StopAtPower and power and power >= CONFIG.Summon.StopAtPower then
-        if not CONFIG.Summon.KeepSummoningUntilSixStar or hasSix then
-            STATE.SummonDecision = "Stopped (team power " .. tostring(math.floor(power)) .. " >= " .. tostring(CONFIG.Summon.StopAtPower) .. ")"
-            return
-        end
+local function runSummon(data)
+    if not CONFIG.Summon.Enabled then
+        STATE.SummonDecision = "Disabled in CONFIG.Summon.Enabled"
+        return
     end
 
-    if WORKERS.Summon or clockNow() < RUNTIME.LastSummonAt then return end
+    -- No tutorial, account-power, six-star, or cooldown limits: Standard summoning runs nonstop whenever gems allow.
+    if WORKERS.Summon then
+        STATE.SummonDecision = WORKERS.Summon.Done and "Processing Standard summon response" or "Waiting for Standard summon response"
+        return
+    end
+    local now = clockNow()
+    if now < RUNTIME.LastSummonAt then
+        STATE.SummonDecision = "Summon pacing wait: " .. tostring(string.format("%.2f", RUNTIME.LastSummonAt - now)) .. "s"
+        return
+    end
+
     local gems = tonumber(data and data.gems)
-    if gems == nil then RUNTIME.LastSummonAt = clockNow() + CONFIG.Summon.RetryWhenShort; return end
+    if gems == nil then
+        STATE.SummonDecision = "Waiting for player gem data"
+        RUNTIME.LastSummonAt = now + (tonumber(CONFIG.Summon.RetryWhenShort) or 0.25)
+        return
+    end
 
     local defs = MODULES.Defs
-    local activeBannerId = nil
-    if CONFIG.Summon.BannerId and isBannerAvailable(CONFIG.Summon.BannerId) then
-        activeBannerId = CONFIG.Summon.BannerId
+    if type(defs) ~= "table" then
+        STATE.SummonDecision = "Waiting for summon definitions"
+        RUNTIME.LastSummonAt = now + (tonumber(CONFIG.Summon.RetryWhenShort) or 0.25)
+        return
     end
+
+    local tierId, tier, featured = getStandardSummonOptions()
 
     if CONFIG.Summon.UseDailyFreePull and type(defs.FreeLeft) == "function" then
         local serverNow = serverTavernNow()
         local freeOk, freeLeft = pcall(defs.FreeLeft, data, serverNow)
         if freeOk and type(freeLeft) == "number" and freeLeft <= 0 then
-            startSummon(10, activeBannerId, true, nil, nil, 0, data)
+            STATE.SummonDecision = "Standard daily free x10 available"
+            startSummon(10, true, nil, featured, 0, data)
             return
+        elseif not freeOk then
+            logEvent("WARN", "Free-pull readiness check failed: " .. safeText(freeLeft))
         end
     end
 
-    local tierId = "normal"
-    local tier = nil
-    if type(defs.Tier) == "function" then
-        local ok, value = pcall(defs.Tier, tierId)
-        if ok and type(value) == "table" then tier = value end
-    end
-
-    local sizes = {}
+    local sizes, seenSizes = {}, {}
     for _, size in ipairs(CONFIG.Summon.PullSizes) do
         local n = tonumber(size)
-        if n and n > 0 then sizes[#sizes + 1] = math.floor(n) end
+        if n and n > 0 then
+            n = math.floor(n)
+            if not seenSizes[n] then sizes[#sizes + 1] = n; seenSizes[n] = true end
+        end
     end
+    if CONFIG.Summon.SpendAllNormalGems and not seenSizes[1] then sizes[#sizes + 1] = 1 end
     table.sort(sizes, function(a, b) return a > b end)
 
     local selectedCount, selectedCost, selectedCostSource, cheapestCost = nil, nil, nil, nil
     for _, count in ipairs(sizes) do
-        local cost, source = resolveBannerCost(data, count, activeBannerId, tier)
+        local cost, source = resolveStandardSummonCost(data, count, tier)
         if cost and cost > 0 then
             if not cheapestCost or cost < cheapestCost then cheapestCost = cost end
-            if gems >= cost then selectedCount, selectedCost, selectedCostSource = count, cost, source; break end
+            if gems >= cost then
+                selectedCount, selectedCost, selectedCostSource = count, cost, source
+                break
+            end
         end
     end
 
     if not selectedCount then
         STATE.SelectedPullSize, STATE.SelectedPullCost = nil, cheapestCost
-        STATE.SummonDecision = "Saving Gems (" .. tostring(activeBannerId or "standard") .. "): have=" .. tostring(gems) .. ", need=" .. tostring(cheapestCost or "unavailable")
-        RUNTIME.LastSummonAt = clockNow() + CONFIG.Summon.RetryWhenShort
+        STATE.SummonDecision = "Standard: insufficient gems; have=" .. tostring(gems) .. ", need=" .. tostring(cheapestCost or "unavailable")
+        RUNTIME.LastSummonAt = now + (tonumber(CONFIG.Summon.RetryWhenShort) or 0.25)
         return
     end
 
     STATE.SelectedPullSize, STATE.SelectedPullCost = selectedCount, selectedCost
-    STATE.SummonDecision = "Selected " .. tostring(activeBannerId or "standard") .. " x" .. tostring(selectedCount) .. " (" .. tostring(selectedCost) .. " Gems via " .. tostring(selectedCostSource) .. ")"
-    startSummon(selectedCount, activeBannerId, false, nil, tierId, selectedCost, data)
+    STATE.SummonDecision = "Nonstop Standard x" .. tostring(selectedCount) .. " (" .. tostring(selectedCost) .. " Gems via " .. tostring(selectedCostSource) .. ")"
+    startSummon(selectedCount, false, tierId, featured, selectedCost, data)
 end
 
 local function processSummonWorker(data)
@@ -1457,17 +1549,44 @@ local function processSummonWorker(data)
 
     local worker = completedWorker("Summon")
     if not worker then return end
+    local now = clockNow()
     local response = worker.Result
     local bLabel = (worker.Meta and worker.Meta.BannerId) or "Standard"
+
     if not worker.Ok or type(response) ~= "table" or response.ok ~= true then
+        RUNTIME.TotalSummonRejected = RUNTIME.TotalSummonRejected + 1
         local msg = type(response) == "table" and tostring(response.msg or "invalid") or safeText(response)
+        local msgLower = string.lower(msg)
+        local isRateLimited = string.find(msgLower, "too fast", 1, true) or string.find(msgLower, "wait", 1, true)
+
+        if isRateLimited then
+            RUNTIME.TotalSummonRateLimited = RUNTIME.TotalSummonRateLimited + 1
+            local backoff = tonumber(CONFIG.Summon.RateLimitBackoff) or 1.1
+            STATE.LastSummon = "pacing (" .. bLabel .. "): " .. msg
+            STATE.SummonDecision = "Rate-limited by server; backing off " .. tostring(backoff) .. "s"
+            RUNTIME.LastSummonResult = STATE.LastSummon
+            RUNTIME.LastSummonAt = now + backoff
+            return
+        end
+
         STATE.LastSummon = worker.Ok and ("rejected (" .. bLabel .. "): " .. msg) or ("error: " .. msg)
-        local retryDelay = string.find(string.lower(msg), "not enough gems", 1, true)
-            and CONFIG.Summon.RetryWhenShort or CONFIG.Summon.RetryAfterFailure
-        RUNTIME.LastSummonAt = clockNow() + retryDelay
+        STATE.SummonDecision = STATE.LastSummon
+        RUNTIME.LastSummonResult = STATE.LastSummon
+        logEvent("WARN", "Standard summon was not accepted: " .. msg)
+
+        local retryDelay
+        if string.find(msgLower, "not enough gems", 1, true) then
+            retryDelay = tonumber(CONFIG.Summon.RetryWhenShort) or 0.25
+        elseif worker.Ok then
+            retryDelay = tonumber(CONFIG.Summon.DefaultRetryDelay) or tonumber(CONFIG.Summon.RetryAfterFailure) or 0.6
+        else
+            retryDelay = tonumber(CONFIG.Summon.DefaultRetryDelay) or tonumber(CONFIG.Summon.RetryAfterFailure) or 0.6
+        end
+        RUNTIME.LastSummonAt = now + retryDelay
         return
     end
 
+    RUNTIME.TotalSummonAccepted = RUNTIME.TotalSummonAccepted + 1
     local results = type(response.results) == "table" and response.results or {}
     local currentData = getData() or data
     local found = highStarsFromResults(results, currentData)
@@ -1478,7 +1597,11 @@ local function processSummonWorker(data)
     end
     if #found > 0 then notifyHighStars(found, bLabel .. " summon (" .. tostring(worker.Meta and worker.Meta.Count or #results) .. " pull)") end
     STATE.LastSummon = "accepted " .. bLabel .. " x" .. tostring(worker.Meta and worker.Meta.Count or #results)
-    RUNTIME.LastSummonAt = clockNow() + CONFIG.Summon.RetryAfterSuccess
+    STATE.SummonDecision = STATE.LastSummon
+    RUNTIME.LastSummonResult = STATE.LastSummon
+    logEvent("INFO", STATE.LastSummon)
+    local paceDelay = tonumber(CONFIG.Summon.DelayAfterAccepted) or tonumber(CONFIG.Summon.RetryAfterSuccess) or 1.0
+    RUNTIME.LastSummonAt = now + paceDelay
 end
 
 -- ============================================================================
@@ -1704,7 +1827,7 @@ local function getStoryInProgress()
 end
 
 -- ============================================================================
--- PRIORITY 1: BOSS RUSH (80k+, continue ONLY on rushwin, clean handoff)
+-- PRIORITY 1: BOSS RUSH
 -- ============================================================================
 local function releaseToNextActivity(reason, cooldownSeconds)
     BOSS_RUSH_STATE.InRush = false
@@ -1737,7 +1860,6 @@ local function sendBossRushContinue(reason)
     end
 
     launchWorker("BossRushContinue", function()
-        -- Never include "start" here so it cannot restart the rush mid-run
         local actions = RUSH_CONTINUE_CACHE and {RUSH_CONTINUE_CACHE} or {"continue", "next", "keep", "fight", "yes"}
         local lastRes = nil
         for _, act in ipairs(actions) do
@@ -1893,8 +2015,7 @@ local function runBossRush(data, worldReady, power, infiniteActive)
 end
 
 -- ============================================================================
--- PRIORITY 2: PIXELMAS / KRAMPUS RAID (35k+, Diff 1 ONLY, defeat = 10m retry)
--- + Normal Raid Bosses kept intact (disabled via CONFIG.Raid.Enabled = false)
+-- PRIORITY 2: PIXELMAS / KRAMPUS RAID
 -- ============================================================================
 local function blockRaidDifficulty(bossKey, diff)
     local b = tostring(bossKey or RAID_STATE.ActiveBoss or CONFIG.Raid.Boss)
@@ -2499,7 +2620,7 @@ local function processReviveWorker()
 end
 
 -- ============================================================================
--- AUTO GEAR, SALVAGE & BURST REFORGE (6★+ EQUIPPED ONLY)
+-- AUTO GEAR, SALVAGE & BURST REFORGE
 -- ============================================================================
 local function copyDataWithEquip(data)
     local copy = table.clone(data)
@@ -2855,7 +2976,7 @@ local function processScrollWorker()
 end
 
 -- ============================================================================
--- AUTO CREST (6★+ EQUIPPED ONLY)
+-- AUTO CREST
 -- ============================================================================
 local function resolveCrestRarityRanks()
     local crests = MODULES.Crests
@@ -3050,7 +3171,7 @@ local function processCrestWorker()
 end
 
 -- ============================================================================
--- AWAKENING / EVOLVE (5★ allowed if account has NO 6★ yet)
+-- AWAKENING / EVOLVE
 -- ============================================================================
 local function invokeEvolveHero(key)
     if CONFIG.Evolve.AutoCraftMedals then
@@ -3307,7 +3428,7 @@ local function runAutoPets(data)
                 if canAttemptPetEquip(slot, bestNew.Id) then
                     if launchWorker("Pet", function()
                         local ok, res = pcall(function() return REMOTES.Pet:InvokeServer("equip", bestNew.Id, slot) end)
-                            if not ok or type(res) ~= "table" or res.ok ~= true then
+                        if not ok or type(res) ~= "table" or res.ok ~= true then
                             ok, res = pcall(function() return REMOTES.Pet:InvokeServer("equip", bestNew.Id) end)
                         end
                         if ok and type(res) == "table" and res.ok == true then
@@ -3326,7 +3447,7 @@ local function runAutoPets(data)
                     if canAttemptPetEquip(swapSlot, bestNew.Id) then
                         if launchWorker("Pet", function()
                             pcall(function() REMOTES.Pet:InvokeServer("unequip", weakestEq.Id) end)
-                            SESSION_PET_SLOTS[swapSlot] = nil -- wait for server-confirmed state before caching a replacement
+                            SESSION_PET_SLOTS[swapSlot] = nil
                             task.wait(0.15)
                             local ok, res = pcall(function() return REMOTES.Pet:InvokeServer("equip", bestNew.Id, swapSlot) end)
                             if not ok or type(res) ~= "table" or res.ok ~= true then
@@ -3430,10 +3551,19 @@ local function initialize()
     setupAntiAfk()
     applyLowLagMode()
     local client, shared = getChild(ReplicatedStorage, "Client"), getChild(ReplicatedStorage, "Shared")
-    if not client or not shared then setError("Initialization waiting: ReplicatedStorage.Client/Shared not ready"); return false end
-    local ui, uiErr = requireModule(client, "UI"); if not ui then setError("Summon initialization: " .. safeText(uiErr)); return false end; MODULES.UI = ui
-    local defs, defsErr = requireModule(shared, "Defs"); if not defs then setError("Summon initialization: " .. safeText(defsErr)); return false end; MODULES.Defs = defs
-    local roll = findRemote("Roll", "RemoteFunction"); if not roll then setError("Required summon remote unavailable"); return false end; REMOTES.Roll = roll
+    local ui, uiErr = requireModule(client, "UI", true); if not ui then setError("Summon initialization: " .. safeText(uiErr)); return false end; MODULES.UI = ui
+    local defs, defsErr = requireModule(shared, "Defs", true); if not defs then setError("Summon initialization: " .. safeText(defsErr)); return false end; MODULES.Defs = defs
+    local screens = client and getChild(client, "Screens")
+    local bannerUI, bannerErr = requireModule(screens, "BannerUI", true)
+    if bannerUI then
+        MODULES.BannerUI = bannerUI
+    else
+        logEvent("WARN", "BannerUI helpers unavailable; using base Standard defaults: " .. safeText(bannerErr))
+    end
+    local roll = findRemote("Roll", "RemoteFunction") or findRemote("Roll", "RemoteEvent")
+    if not roll then setError("Required summon remote unavailable"); return false end
+    REMOTES.Roll = roll
+    if type(MODULES.UI.Data) ~= "function" then setError("UI.Data is not a function"); return false end
     local ok, data = pcall(function() return MODULES.UI.Data() end)
     if not ok or type(data) ~= "table" or tonumber(data.gems) == nil then setError("UI.Data() or Gems field is not ready"); return false end
     RUNTIME.Initialized = true; STATE.LastAction = "Summon core initialized"; STATE.SummonDecision = "Ready"; clearError()
@@ -3514,25 +3644,16 @@ local function runFarmScheduler(data, teamConfirmed, tutorialActive, targetTeam)
         return
     end
 
-    -- Gear-First Rule
     if needsGear and not raidActive and not rushActive then
         STATE.LastPixelmas = string.format("paused (gearing team %d/%d via Story)", gearedCount, teamCount)
         if runStory(data, worldReady, power, infiniteActive, true) then return end
     end
 
-    -- 1ST PRIORITY: Boss Rush (80k+, continue ONLY on rushwin, clean handoff to Pixelmas)
     if not needsGear and not raidActive and runBossRush(data, worldReady, power, infiniteActive) then return end
-
-    -- 2ND PRIORITY: Pixelmas / Krampus Raid (35k+, Diff 1 ONLY, defeat = 10m retry)
     if not needsGear and not rushActive and runPixelmasRaid(data, worldReady, power, infiniteActive) then return end
-
-    -- Normal Raids (kept in script, disabled while CONFIG.Raid.Enabled == false)
     if not needsGear and not rushActive and runAutoRaid(data, worldReady, power, infiniteActive) then return end
-
-    -- Story (< 30k power, 10m defeat cooldown)
     if runStory(data, worldReady, power, infiniteActive, needsGear) then return end
 
-    -- Infinite Lobby fallback
     ensureInfiniteLobby()
 end
 
@@ -3546,6 +3667,11 @@ local function runCycle()
     if not initialize() then return end
     local data = getData(); if not data then setError("Player data unavailable"); return end
     clearError()
+
+    -- Start nonstop Standard summoning immediately whenever gems allow.
+    runSummon(data)
+    processSummonWorker(data)
+    processOrphanedSummons(data)
 
     ensureBattleSettings(data)
     runAutoRevive(data)
@@ -3570,7 +3696,6 @@ local function runCycle()
         end
     end
 
-    runSummon(data, tutorialActive)
     runFarmScheduler(data, teamConfirmed, tutorialActive, targetTeam)
 
     STATE.Running = RUNTIME.Running
@@ -3649,6 +3774,18 @@ local function status()
         LastAction = STATE.LastAction,
         Tutorial = data and (tonumber(data.tut) == 2 and "complete" or (tutorialIsActive(data) and "active" or "inactive")) or "unavailable",
         LastSummon = STATE.LastSummon, SummonDecision = STATE.SummonDecision,
+        SummonEnabled = CONFIG.Summon.Enabled,
+        SummonInitialized = RUNTIME.Initialized,
+        SummonRemoteAvailable = REMOTES.Roll ~= nil,
+        SummonRequestPending = WORKERS.Summon ~= nil and not WORKERS.Summon.Done,
+        SummonTierId = RUNTIME.StandardSummonTierId,
+        SummonFeatured = RUNTIME.StandardSummonFeatured,
+        LastSummonRequestAt = RUNTIME.LastSummonRequestAt,
+        LastSummonResult = RUNTIME.LastSummonResult,
+        TotalSummonAttempts = RUNTIME.TotalSummonAttempts,
+        TotalSummonAccepted = RUNTIME.TotalSummonAccepted,
+        TotalSummonRejected = RUNTIME.TotalSummonRejected,
+        TotalSummonRateLimited = RUNTIME.TotalSummonRateLimited,
         SelectedPullSize = STATE.SelectedPullSize, SelectedPullCost = STATE.SelectedPullCost,
         DelayedSummonResponses = #ORPHANED_SUMMONS,
         LastClaim = STATE.LastClaim, LastPixelmasClaim = STATE.LastPixelmasClaim, LastCode = STATE.LastCode,
@@ -3662,6 +3799,10 @@ local function status()
         NoRender = RUNTIME.NoRenderStatus,
         GraphicsQuality = RUNTIME.GraphicsQualityStatus,
         FPSCap = RUNTIME.FPSCapStatus,
+        EntitledBattleSpeed = RUNTIME.EntitledBattleSpeed,
+        RequestedBattleSpeed = RUNTIME.LastRequestedBattleSpeed,
+        CurrentBattleSpeed = (MODULES.Clock and tonumber(MODULES.Clock.speed)) or (data and tonumber(data.speed)),
+        BattleSpeedDecision = RUNTIME.BattleSpeedDecision,
         BossRush = STATE.LastBossRush,
         Pixelmas = STATE.LastPixelmas,
         Raid = STATE.LastRaid,
