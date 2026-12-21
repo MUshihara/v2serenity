@@ -2,6 +2,7 @@
     Chop a Tree and Grow an Egg - MARKET SNIPER FINAL
 
     Scope: Market-only automation plus Equip Best after successful purchases.
+    Sends a Discord webhook after server-confirmed Bought or Inbox purchases.
     No tree farming, chopping, fruit pickup, feeding, hatching, training,
     questing, pet placement, or other automation is included.
 
@@ -37,6 +38,7 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local StarterGui = game:GetService("StarterGui")
+local HttpService = game:GetService("HttpService")
 
 local LocalPlayer = Players.LocalPlayer
 if not LocalPlayer then
@@ -54,6 +56,11 @@ local function getEnvironment()
 end
 
 local ENV = getEnvironment()
+
+-- Paste your Discord webhook URL here. Keep it private; anyone with this URL
+-- can post messages to that Discord channel.
+local WEBHOOK_URL = "https://discord.com/api/webhooks/1584592436921897062/Dl8nkOlZmJ87OaG-ailm4Fd_jS5CnZv2MbpuTJgmsIW2ZjKR0wOey5PwanImtdo1dDEg"
+
 local TOKEN = {}
 ENV.__CHOPTREE_MARKET_SNIPER_TOKEN = TOKEN
 ENV.__CHOPTREE_MARKET_SNIPER_STOP = false
@@ -243,6 +250,108 @@ local function petDetails(group)
     return species, mutation, giant
 end
 
+local function petDisplayName(candidate)
+    local name = tostring(candidate.Species or "Unknown Pet")
+    local mutation = tostring(candidate.Mutation or "Normal")
+    local giant = tonumber(candidate.Giant) or 0
+
+    if mutation ~= "" and string.lower(mutation) ~= "normal" then
+        name = mutation .. " " .. name
+    end
+    if giant > 0 then
+        name = "Giant " .. name
+    end
+    return name
+end
+
+local function findHttpRequest()
+    local requestFunction = ENV.request or ENV.http_request
+    if type(requestFunction) == "function" then
+        return requestFunction
+    end
+
+    local synTable = ENV.syn
+    if type(synTable) == "table" and type(synTable.request) == "function" then
+        return synTable.request
+    end
+
+    local httpTable = ENV.http
+    if type(httpTable) == "table" and type(httpTable.request) == "function" then
+        return httpTable.request
+    end
+
+    return nil
+end
+
+local function sendPurchaseWebhook(candidate, resultCode)
+    local url = tostring(ENV.__CHOPTREE_MARKET_WEBHOOK_URL or WEBHOOK_URL)
+    if url == "" then
+        return
+    end
+
+    if not url:match("^https://") then
+        notify("Webhook not sent: configure an HTTPS webhook URL in the script.")
+        return
+    end
+
+    local requestFunction = findHttpRequest()
+    if type(requestFunction) ~= "function" then
+        notify("Purchase confirmed, but this executor has no supported HTTP request function for the webhook.")
+        return
+    end
+
+    local petName = petDisplayName(candidate)
+    local payload = {
+        username = "ChopTree Market Sniper",
+        embeds = {{
+            title = "Market purchase confirmed",
+            color = 5763719,
+            fields = {
+                { name = "Pet", value = petName, inline = true },
+                { name = "Tier", value = tostring(candidate.TierName), inline = true },
+                { name = "Income", value = formatIncome(candidate.Income), inline = true },
+                { name = "Price", value = tostring(candidate.Price) .. " PCoins", inline = true },
+                { name = "Purchase result", value = tostring(resultCode), inline = true },
+            },
+            footer = { text = "Chop a Tree and Grow an Egg" },
+            timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+        }},
+    }
+
+    task.spawn(function()
+        local encodedOk, body = pcall(function()
+            return HttpService:JSONEncode(payload)
+        end)
+        if not encodedOk then
+            notify("Purchase confirmed, but webhook payload encoding failed.")
+            return
+        end
+
+        local requestOk, response = pcall(function()
+            return requestFunction({
+                Url = url,
+                Method = "POST",
+                Headers = {
+                    ["Content-Type"] = "application/json",
+                },
+                Body = body,
+            })
+        end)
+
+        if not requestOk then
+            notify("Purchase confirmed, but webhook delivery failed.")
+            return
+        end
+
+        if type(response) == "table" then
+            local statusCode = tonumber(response.StatusCode or response.Status)
+            if response.Success == false or (statusCode and (statusCode < 200 or statusCode >= 300)) then
+                notify("Purchase confirmed, but webhook endpoint rejected the notification.")
+            end
+        end
+    end)
+end
+
 local function incomePerSecond(tier, group)
     local species, mutation, giant = petDetails(group)
     if not species or type(GameConfig.petIncome) ~= "function" then
@@ -354,6 +463,7 @@ local function collectCandidates(tierName, tierValue, response)
             and price <= MAX_PRICE
             and count > mine then
 
+            local species, mutation, giant = petDetails(group)
             local candidate = {
                 TierName = tierName,
                 TierValue = tierValue,
@@ -361,6 +471,9 @@ local function collectCandidates(tierName, tierValue, response)
                 Price = price,
                 Count = count,
                 Mine = mine,
+                Species = species or group.Name or "Unknown Pet",
+                Mutation = mutation or group.Mutation or "Normal",
+                Giant = giant or tonumber(group.Giant) or 0,
                 Income = incomePerSecond(tierValue, group) or 0,
             }
 
@@ -482,15 +595,21 @@ local function tryTier(tierName, tierValue)
         if code == "Bought" then
             purchaseCount += 1
             retryAfter[cooldownKey(candidate)] = os.clock() + cooldownSeconds
-            notify("PURCHASE CONFIRMED: " .. candidate.TierName .. " | "
-                .. formatIncome(candidate.Income) .. " | " .. tostring(candidate.Price) .. " PCoins.")
+            notify("PURCHASE CONFIRMED: " .. petDisplayName(candidate) .. " | "
+                .. candidate.TierName .. " | " .. formatIncome(candidate.Income)
+                .. " | " .. tostring(candidate.Price) .. " PCoins.")
+            sendPurchaseWebhook(candidate, "Bought")
             task.wait(0.25)
             requestEquipBest("confirmed " .. candidate.TierName .. " purchase")
             task.wait(0.55)
             return
         elseif code == "Inbox" then
             purchaseCount += 1
-            notify("Purchase sent to market inbox. Auto-equip skipped because the pet is not in inventory yet; stopping to avoid inbox buildup.")
+            notify("PURCHASE CONFIRMED IN INBOX: " .. petDisplayName(candidate) .. " | "
+                .. candidate.TierName .. " | " .. formatIncome(candidate.Income)
+                .. " | " .. tostring(candidate.Price) .. " PCoins.")
+            sendPurchaseWebhook(candidate, "Inbox")
+            notify("Auto-equip skipped because the pet is not in inventory yet; stopping to avoid inbox buildup.")
             purchaseStopped = true
             return
         elseif code == "Gone" or code == "PriceUp" then
@@ -508,6 +627,9 @@ local function tryTier(tierName, tierValue)
 end
 
 notify("Started: Cosmic first, Celestial second. Automatic market buying and Equip Best are enabled.")
+if tostring(ENV.__CHOPTREE_MARKET_WEBHOOK_URL or WEBHOOK_URL) == "" then
+    notify("Webhook is not configured yet. Paste your Discord webhook URL into WEBHOOK_URL to receive purchase alerts.")
+end
 log("Filters: 10-20 PCoins; Celestial >= 50T/s; current balance=" .. tostring(currentPoints()) .. ".")
 log("Market read cadence: alternating tiers every " .. string.format("%.2f", tierRequestGap)
     .. "s; each tier about every " .. string.format("%.2f", tierRequestGap * 2) .. "s.")
