@@ -1,15 +1,7 @@
--- ChopTree tutorial -> market -> training with mutation-triggered fruit trips.
--- Custom automation, not affiliated with the game.
--- F8 pause/resume, F9 stop. No paid purchases, trading, or tutorial-state edits.
--- Uses configurable movement, owned tools, existing prompts, and the verified
--- cash-only TrainUpgrade request used by the game's training sign.
--- Starts automatically, including when loaded through Real MCP live-reload.
--- Do not separately call Run() while the automatic runner is active.
-
 -- Set each Discord webhook URL locally. Blank disables that category.
-local PET_WEBHOOK_URL = "https://discord.com/api/webhooks/1585133326983889036/CVcRMPexYs-x9oK9KGFt3GYmELXwfHqNG53MfwTI2NGgRQE_ZyOqDA-m0FLGXMd43zu9"
-local EGG_WEBHOOK_URL = "https://discord.com/api/webhooks/1585133377944555602/S922IgSnymFh3OajybqY2xBOnI2WWETGN2zeVIRQQgbUjHyaN6yRJbzMwZnEA8iInm6i"
-local FRUIT_WEBHOOK_URL = "https://discord.com/api/webhooks/1585133422081220660/7F35S5DBC2kgDBTkq6t0OSNTScvYVxUocRiaerJxDe0_M_o8CkUFXy9vaq6W-9e_2XCQ"
+local LIST_WEBHOOK_URL = "https://discord.com/api/webhooks/1585133326983889036/CVcRMPexYs-x9oK9KGFt3GYmELXwfHqNG53MfwTI2NGgRQE_ZyOqDA-m0FLGXMd43zu9"
+local SELL_WEBHOOK_URL = "https://discord.com/api/webhooks/1585133377944555602/S922IgSnymFh3OajybqY2xBOnI2WWETGN2zeVIRQQgbUjHyaN6yRJbzMwZnEA8iInm6i"
+local SUMMARY_WEBHOOK_URL = "https://discord.com/api/webhooks/1585133422081220660/7F35S5DBC2kgDBTkq6t0OSNTScvYVxUocRiaerJxDe0_M_o8CkUFXy9vaq6W-9e_2XCQ" -- only this report includes the Roblox username
 local MARKET_EGG_TIERS = {"Quantum", "Orbit", "Cyber", "Mecha"}
 local MARKET_EGG_MUTATIONS = {Quantum = 0, Orbit = 0, Cyber = 2, Mecha = 2}
 local MARKET_FRUIT = "Quantum Berry"
@@ -26,8 +18,8 @@ local OPTIONS = {
     KeepHistory = false,
     Diagnostics = false, -- production: no automatic text log or event history
     DiagnosticsFlushSeconds = 60,
-    Disable3DRendering = true, -- keep the game visible; the FPS cap still applies
-    FPSCap = 10, -- only lowers an existing cap; preserves lower caps such as 10
+    Disable3DRendering = false, -- keep the game visible; the FPS cap still applies
+    FPSCap = 20, -- only lowers an existing cap; preserves lower caps such as 10
     KeepPerformanceSettingsOnStop = true,
     PetSnapshotCacheSeconds = 0.5,
     Movement = "HeartbeatTween",
@@ -37,6 +29,12 @@ local OPTIONS = {
     SafeZoneMargin = 8,
     FruitClaimTimeout = 15,
     MarketEnabled = true,
+    ResaleMode = true, -- exclusive after tutorial; false restores the farming routine
+    ResaleReserve = 10, -- PCoins left after buying and paying the listing fee
+    ResaleMinProfit = 20, -- estimated PCoins, never a guaranteed sale
+    ResaleStretch = 2, -- maximum multiple of the usual buy cap for exceptional offers
+    ResaleStretchShare = 0.25, -- includes fee, calculated after the reserve
+    ResaleHighIncome = 1e15, -- 1Qa/s minimum for above-cap Cosmic/Celestial buys
     PetTarget = 17, -- market target; existing owned pets count toward it
     MinPetPrice = 10,
     MaxPetPrice = 20,
@@ -464,14 +462,11 @@ local function log(message)
 end
 
 M.WebhookStatuses = {}
-local function notifyConfirmedPurchase(candidate, code, kind)
-    if code ~= "Bought" and code ~= "Inbox" then return end
-    kind = kind or "Pet"
-    local urls = {Pet = PET_WEBHOOK_URL, Egg = EGG_WEBHOOK_URL, Fruit = FRUIT_WEBHOOK_URL}
+local function sendReport(kind, title, fields)
+    local urls = {List = LIST_WEBHOOK_URL, Sell = SELL_WEBHOOK_URL, Summary = SUMMARY_WEBHOOK_URL}
     local url = urls[kind]:match("^%s*(.-)%s*$")
     local function setStatus(status)
         M.WebhookStatuses[kind] = status
-        if kind == "Pet" then M.WebhookStatus = status end
     end
     if url == "" then
         setStatus("Not configured")
@@ -490,23 +485,12 @@ local function notifyConfirmedPurchase(candidate, code, kind)
         setStatus("HTTP request API unavailable")
         return
     end
-    local fields = {
-        {name = kind, value = tostring(candidate.species), inline = true},
-        {name = "Price", value = tostring(candidate.price) .. " PCoins", inline = true},
-        {name = "Result", value = code, inline = true},
-    }
-    if kind == "Pet" then
-        table.insert(fields, {name = "Tier", value = tostring(candidate.tierName), inline = true})
-        table.insert(fields, {name = "Income", value = string.format("%.2fT/s", candidate.income / 1e12), inline = true})
-    else
-        table.insert(fields, {name = "Mutations", value = candidate.mutation, inline = false})
-    end
     local ok, body = pcall(HttpService.JSONEncode, HttpService, {
         username = "ChopTree Market",
         allowed_mentions = {parse = {}},
         embeds = {{
-            title = kind .. " market purchase confirmed",
-            color = 5763719,
+            title = title,
+            color = kind == "Sell" and 5763719 or kind == "List" and 3447003 or 15844367,
             fields = fields,
             timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
         }},
@@ -516,8 +500,7 @@ local function notifyConfirmedPurchase(candidate, code, kind)
         return
     end
     setStatus("Sending")
-    -- One request per confirmed purchase, no polling or automatic retries.
-    -- A notification must not delay equipping or trigger another purchase.
+    -- Delivery is independent of market transactions; never retry an order here.
     task.spawn(function()
         local sent, response = pcall(send, {
             Url = url, Method = "POST",
@@ -922,6 +905,7 @@ local function marketCheckpoint()
     if activeJob and activeJob.cancelled() then M.Stop("Job cancelled") end
     if STATE and not STATE.alive() then M.Stop("Reloaded") end
     if M.Stopped then return false end
+    if M.reportTick then M.reportTick() end
     if activeJob then activeJob.progress({
         phase = "Market", status = M.Paused and "Paused" or M.Status,
         equipped = M.EquippedPets, owned = M.OwnedPets,
@@ -947,7 +931,7 @@ end
 
 -- Transport errors/late replies are not purchase failures: never retry a
 -- potentially successful buy. A per-account pending ledger survives reloads.
-local function marketRequest(remote, ...)
+local function checkedMarketRequest(remote, preflight, ...)
     if not marketWait(0.01) then return nil end
     if not marketWait(math.max(0,
         lastMarketRequestAt + OPTIONS.MarketMinCallGap - os.clock()))
@@ -961,6 +945,7 @@ local function marketRequest(remote, ...)
     end
     task.spawn(function()
         local ok, value = pcall(function()
+            if preflight and not preflight() then return {localHold = true} end
             return remote:InvokeServer(table.unpack(args, 1, args.n))
         end)
         result.ok, result.value, result.done = ok, value, true
@@ -973,6 +958,481 @@ local function marketRequest(remote, ...)
     if not result.done or not result.ok or type(result.value) ~= "table" then return nil end
     return result.value
 end
+
+local function marketRequest(remote, ...)
+    return checkedMarketRequest(remote, nil, ...)
+end
+
+-- BEGIN RESALE
+local function resaleFunds(balance, cost, stretch)
+    if type(balance) ~= "number" or not (balance >= 0 and balance < math.huge) then return false end
+    local available = math.floor(balance) - OPTIONS.ResaleReserve
+    return cost <= available and (not stretch or cost <= math.floor(available * OPTIONS.ResaleStretchShare))
+end
+
+local function resaleLimits(kind, tier, mutations, income)
+    if kind == "Fruit" then
+        if mutations < 1 then return end
+        if tier == "Quantum Berry" then return 20, 150, mutations >= 2 end
+        if tier == "Zero-G Melon" and mutations >= 2 then return 20, 120, false end
+        if tier == "Plasma Lemon" then return mutations >= 2 and 20 or 15, 100, mutations >= 2 end
+    elseif kind == "Pet" then
+        local exceptional = (income or 0) >= OPTIONS.ResaleHighIncome
+        if tier == "Cosmic" then return mutations > 0 and 50 or 30, mutations > 0 and 250 or 200, exceptional end
+        if tier == "Celestial" and mutations >= 2 then return 20, 150, exceptional end
+    elseif kind == "Egg" then
+        if tier == "Quantum" then return 30, 250, true end
+        if tier == "Orbit" then return 30, 100, true end
+        if (tier == "Cyber" or tier == "Mecha") and mutations >= 2 then return 30, 150, mutations >= 4 end
+    end
+end
+
+-- Compare only identical market keys (species, mutation set and giant size).
+-- A disappearing group is not a sale. Use asking prices only as an estimate.
+local function resaleQuote(series, now, kind, tier, mutations, price, balance, settings, income)
+    local cap, ceiling, exceptional = resaleLimits(kind, tier, mutations, income)
+    if not cap or price < math.max(10, settings.MinPrice) or price % 1 ~= 0 then return end
+    local stretch = price > cap
+    if stretch and (not exceptional or price > cap * OPTIONS.ResaleStretch) then return end
+    local prices = {}
+    for _, sample in ipairs(series) do
+        if now - sample.at <= 300 then table.insert(prices, sample.price) end
+    end
+    if #prices < (stretch and 5 or 3) then return end
+    table.sort(prices)
+    local median = prices[math.ceil(#prices / 2)]
+    if price * (stretch and 3 or 2) > median then return end
+    local ask = math.min(ceiling, math.floor(median * 0.70), settings.MaxPrice.Points)
+    local fee = math.max(1, math.ceil(ask * settings.ListFee))
+    local margin = math.floor(ask * (1 - settings.Tax)) - fee - price
+    if margin < OPTIONS.ResaleMinProfit or not resaleFunds(balance, price + fee, stretch) then return end
+    return ask, fee, margin, median, stretch
+end
+
+local function chooseResale(rows, kind, tier, history, now, balance, settings, config, keys)
+    local best
+    for _, g in ipairs(rows) do
+        local price = tonumber(g.Lowest)
+        if g.Tier ~= tier or type(g.Key) ~= "string" or not price or not (price > 0 and price < math.huge)
+            or (tonumber(g.Count) or 0) < 1 or (tonumber(g.Mine) or 0) > 0 then continue end
+        local parsed = keys.parse(kind, g.Key)
+        if not parsed then continue end
+        local mutations = #config.mutationParts(parsed.Mutation)
+        local id = kind .. "|" .. tier .. "|" .. g.Key
+        local series = history[id] or {}
+        history[id] = series
+        local income = 0
+        if kind == "Pet" then
+            local ok, value = pcall(config.petIncome, tier, parsed.Mutation, parsed.Giant or 0, parsed.Species)
+            if not ok or type(value) ~= "number" or not (value >= 0 and value < math.huge) then
+                history[id] = nil
+                continue
+            end
+            income = value
+        end
+        local ask, fee, margin, median, stretch = resaleQuote(series, now, kind, tier, mutations,
+            price, balance, settings, income)
+        -- Space observations to avoid counting an unchanged cached response repeatedly.
+        if #series == 0 or now - series[#series].at >= 15 then
+            table.insert(series, {price = price, at = now})
+            if #series > 21 then table.remove(series, 1) end
+        end
+        if ask and (not best or mutations > best.mutations
+            or mutations == best.mutations and (income > best.income
+                or income == best.income and margin > best.margin)) then
+            best = {kind = kind, tierName = tier, key = g.Key, price = price, ask = ask,
+                fee = fee, margin = margin, median = median, mutations = mutations,
+                mutation = parsed.Mutation, species = parsed.Species or tier,
+                income = income, stretch = stretch}
+        end
+    end
+    return best
+end
+
+local function resaleInventory(kind, keys)
+    local bag, char = player:FindFirstChildOfClass("Backpack"), player.Character
+    assert(bag and char and player:GetAttribute("InventoryReady") == true, "Inventory not ready")
+    local result = {}
+    for _, container in ipairs({bag, char}) do
+        for _, tool in ipairs(container:GetChildren()) do
+            if not tool:IsA("Tool") then continue end
+            local fruit = kind == "Fruit"
+            if fruit and (not tool:GetAttribute("Fruit") or tool:GetAttribute("Secured") ~= true
+                or tool:GetAttribute("GiantEggId") ~= nil) then continue end
+            local id = tool:GetAttribute(fruit and "Uid" or kind .. "Id")
+            if id then
+                assert(type(id) == "string" and id ~= "" and not result[id], "Ambiguous inventory ID")
+                result[id] = {tier = tool:GetAttribute(fruit and "Fruit" or kind .. "Tier"),
+                    key = keys.ofTool(kind, tool), tool = tool}
+            end
+        end
+    end
+    return result, char
+end
+
+local function newResaleItem(before, after, trade)
+    local found
+    for id, row in pairs(before) do
+        local same = after[id]
+        assert(same and same.key == row.key and same.tier == row.tier and same.tool == row.tool,
+            "Inventory changed during trade")
+    end
+    for id, row in pairs(after) do
+        if not before[id] then
+            assert(not found, "Multiple deliveries; review inventory")
+            if not row.tier or not row.key then return nil end
+            assert(row.key == trade.key and row.tier == trade.tierName, "Unexpected delivery")
+            found = id
+        end
+    end
+    if found then return found, after[found].tool end
+    return nil
+end
+
+local function resaleReports(stats, ledger, keys)
+    local function field(name, value)
+        return {name = name, value = tostring(value), inline = true}
+    end
+    local function coins(value)
+        return value and tostring(value) .. " PCoins" or "Unknown"
+    end
+    local function balance()
+        return tonumber(player:GetAttribute("TimePoints"))
+    end
+    local function itemFields(trade)
+        return {
+            field(trade.kind, trade.species), field("Tier", trade.tierName),
+            field("Mutations", trade.mutation),
+            field(trade.capital and "Capital" or "Maximum capital", coins(trade.capital or trade.price)),
+            field("Listing fee", coins(trade.fee)),
+        }
+    end
+    local function signature(kind, tier, key)
+        return table.concat({kind, tier, key}, "|")
+    end
+    local function itemSignature(item)
+        if type(item) ~= "table" or not item.Kind or not item.Tier then return end
+        local ok, key = pcall(keys.item, item.Kind, item.Name, item.Mutation or "Normal", item.Giant or 0)
+        if ok and key then return signature(item.Kind, item.Tier, key) end
+    end
+    local book = ledger.reports or {open = {}, seen = nil}
+    ledger.reports = book
+    local window
+    local function reset(now)
+        window = {start = now, balance = balance(), listed = 0, sold = 0, proceeds = 0,
+            fees = 0, costs = 0, unknown = 0, unmatched = 0}
+    end
+    reset(os.clock())
+    local report = {}
+    function report.tick()
+        local now = os.clock()
+        if now - window.start < 600 then return end
+        local current = balance()
+        local profit = window.proceeds - window.costs - window.fees
+        local fields = {
+            field("Roblox username", player.Name),
+            field("Listed / sold", window.listed .. " / " .. window.sold),
+            field("Active listings", tostring(stats.active or "?") .. "/" .. stats.cap),
+            field("Sale proceeds", coins(window.proceeds)),
+            field("Capital on sold items", coins(window.costs)),
+            field("Fees on sold items", coins(window.fees)),
+            field(window.unknown > 0 and "Estimated net (maximum costs)" or "Net profit on sold items", coins(profit)),
+            field("PCoin balance", coins(current)),
+            field("Balance change (all activity)", coins(current and window.balance and current - window.balance)),
+        }
+        if window.unmatched > 0 then
+            table.insert(fields, field("Other / unmatched sales excluded", window.unmatched))
+        end
+        reset(now)
+        sendReport("Summary", "10-minute resale summary", fields)
+    end
+    function report.listed(trade, sale, snapshot)
+        local key = signature(trade.kind, trade.tierName, trade.key)
+        local record = {trade = trade, id = sale.listingId or sale.Id, since = tonumber(snapshot.now)}
+        for _, listing in ipairs(snapshot.listings) do
+            if itemSignature(listing.Item) == key and listing.Price == trade.ask then
+                record.ambiguous = true
+            end
+        end
+        table.insert(book.open, record)
+        window.listed += 1
+        local fields = itemFields(trade)
+        table.insert(fields, field("Asking price", coins(trade.ask)))
+        table.insert(fields, field("Projected profit after fee and tax allowance",
+            coins(trade.margin + trade.price - (trade.capital or trade.price))))
+        sendReport("List", "Listed on the market", fields)
+    end
+    local function sold(trade, amount)
+        local cost = trade.capital or trade.price
+        local net = amount - cost - trade.fee
+        window.sold += 1
+        window.costs += cost
+        window.fees += trade.fee
+        window.proceeds += amount
+        if not trade.capital then window.unknown += 1 end
+        stats.sales += 1
+        local fields = itemFields(trade)
+        table.insert(fields, field("Sale proceeds", coins(amount)))
+        table.insert(fields, field(trade.capital and "Net profit" or "Estimated net (maximum cost)", coins(net)))
+        sendReport("Sell", "Sale confirmed", fields)
+    end
+    function report.observe(snapshot)
+        if type(snapshot.history) ~= "table" then return end
+        local active = {}
+        for _, listing in ipairs(snapshot.listings) do
+            if listing.Id then active[listing.Id] = true end
+            local key = itemSignature(listing.Item)
+            for _, record in ipairs(book.open) do
+                local t = record.trade
+                if key == signature(t.kind, t.tierName, t.key) and listing.Price == t.ask
+                    and listing.Currency == "Points" then
+                    if record.id and record.id ~= listing.Id then record.ambiguous = true end
+                    record.id = record.id or listing.Id
+                    record.proceeds = listing.YouGet
+                end
+            end
+        end
+        -- History is a rolling snapshot. Count occurrences to handle identical
+        -- records in one second without replaying them on the next refresh.
+        local seen = {}
+        for _, entry in ipairs(snapshot.history) do
+            local key = itemSignature(entry)
+            local at = tonumber(entry.At)
+            if not key or not at then continue end
+            local id = table.concat({key, tostring(entry.What), tostring(entry.At),
+                tostring(entry.Currency), tostring(entry.Amount)}, "|")
+            seen[id] = (seen[id] or 0) + 1
+            if not book.seen or seen[id] <= (book.seen[id] or 0) then continue end
+            local pending = ledger.pending
+            if entry.What == "Bought" and entry.Currency == "Points" and pending
+                and key == signature(pending.kind, pending.tierName, pending.key)
+                and type(entry.Amount) == "number" and entry.Amount > 0 and entry.Amount <= pending.price then
+                pending.capital = entry.Amount
+            elseif entry.What == "Returned" then
+                for i = #book.open, 1, -1 do
+                    local record = book.open[i]
+                    local t = record.trade
+                    if key == signature(t.kind, t.tierName, t.key) and not active[record.id]
+                        and (not record.since or at >= record.since) then
+                        table.remove(book.open, i)
+                    end
+                end
+            elseif entry.What == "Sold" and entry.Currency == "Points" and type(entry.Amount) == "number" then
+                local match
+                for i, record in ipairs(book.open) do
+                    local t = record.trade
+                    if key == signature(t.kind, t.tierName, t.key) and not record.ambiguous
+                        and (not record.since or at >= record.since)
+                        and entry.Amount == (record.proceeds or t.ask) then
+                        if match then match = nil; break end
+                        match = i
+                    end
+                end
+                if match then
+                    local record = table.remove(book.open, match)
+                    sold(record.trade, entry.Amount)
+                else
+                    window.unmatched += 1
+                end
+            end
+        end
+        book.seen = seen
+        -- An expired/cancelled listing is never booked as income. Allow time
+        -- for a delayed history update, then discard its unmatched cost.
+        for i = #book.open, 1, -1 do
+            local record = book.open[i]
+            if record.id and active[record.id] then
+                record.missing = nil
+            else
+                record.missing = record.missing or os.clock()
+                if os.clock() - record.missing >= 120 then table.remove(book.open, i) end
+            end
+        end
+    end
+    return report
+end
+
+local function runResale()
+    release()
+    M.Phase = "Resale"
+    local settings = Config.Market
+    local cap = settings.MaxListings
+    assert(settings.CashOff == true and type(cap) == "number" and cap > 0
+        and settings.ListFee > 0 and settings.Tax >= 0, "Cannot verify PCoin market rules")
+    local remote = RS.EggGame.Remotes.Market
+    local config, keys = require(RS.EggGame.Config), require(RS.Shared.MarketKey)
+    local account = tostring(player.UserId)
+    shared.ChopTreeMarketLedgers = shared.ChopTreeMarketLedgers or {}
+    local ledgers = shared.ChopTreeMarketLedgers
+    local ledger = ledgers[account] or {buys = 0, expectedOwned = 0}
+    ledgers[account] = ledger
+    assert(not ledger.pending and not ledger.salePending, "Unresolved transaction; check market and inventory")
+    local stats = {cap = cap, bought = 0, listed = 0, requests = 0, sales = 0}
+    M.ResaleStats = stats
+    local reports = resaleReports(stats, ledger, keys)
+    M.reportTick = reports.tick
+    local history, cursor, nextMine, mine = {}, 0, 0, nil
+    local rotation = {"Orbit", "Cosmic", "Quantum Berry", "Quantum", "Plasma Lemon",
+        "Orbit", "Cosmic", "Cyber", "Celestial", "Mecha", "Zero-G Melon"}
+    local kinds = {Cosmic = "Pet", Celestial = "Pet", ["Plasma Lemon"] = "Fruit",
+        ["Quantum Berry"] = "Fruit", ["Zero-G Melon"] = "Fruit"}
+    local function requestMarket(...)
+        stats.requests += 1
+        return marketRequest(remote, ...)
+    end
+    local function refresh()
+        local r = requestMarket("mine", true)
+        if not r or r.ok ~= true or type(r.listings) ~= "table" or r.pending
+            or (tonumber(r.buying) or 0) > 0 then return nil end
+        stats.active = #r.listings
+        reports.observe(r)
+        nextMine = os.clock() + 12
+        return r
+    end
+    local function currentBalance()
+        local balance = tonumber(player:GetAttribute("TimePoints"))
+        stats.balance = balance and balance >= 0 and balance < math.huge and math.floor(balance) or 0
+        stats.spendable = math.max(0, stats.balance - OPTIONS.ResaleReserve)
+        return stats.balance
+    end
+    local function nearMarket()
+        local lobby = workspace:FindFirstChild("Lobby")
+        local spot = lobby and lobby:FindFirstChild("MarketSpot", true)
+        if spot and spot:IsA("BasePart") and approach(spot.Position, 6) then return true end
+        M.Status = "Moving to market"
+        return false
+    end
+    local function executeTrade(trade)
+        mine = refresh()
+        if not mine or stats.active >= cap or M.Stopped then return end
+        local function canBuy()
+            return not M.Stopped and not M.Paused
+                and resaleFunds(currentBalance(), trade.price + trade.fee, trade.stretch)
+        end
+        if not canBuy() then return end
+        local before, char = resaleInventory(trade.kind, keys)
+        local pen = player:GetAttribute("PenPets")
+        local function delivery()
+            local after, current = resaleInventory(trade.kind, keys)
+            assert(char == current and (trade.kind ~= "Pet" or pen == player:GetAttribute("PenPets")),
+                "Character or pen changed; review delivery")
+            return newResaleItem(before, after, trade)
+        end
+        ledger.pending = trade
+        trade.stage = "Buying"
+        M.Status = "Buying " .. trade.species .. " for " .. trade.price .. " PCoins"
+        stats.requests += 1
+        local reply = checkedMarketRequest(remote, canBuy, "buyCheapest", trade.kind, "Points",
+            trade.tierName, trade.key, trade.price)
+        if reply and reply.localHold then
+            ledger.pending = nil
+            M.Status = "Balance changed; skipped purchase"
+            return
+        end
+        local code = reply and (reply.code or reply.why)
+        stats.lastBuyCode = code
+        if code == "Gone" or code == "Later" or code == "PriceUp" or code == "Refunded"
+            or code == "Far" and reply.ok == false then
+            ledger.pending = nil
+            if code == "Far" then M.MarketNeedsProximity = true end
+            return
+        end
+        assert(code == "Bought", "Buy unresolved (" .. tostring(code) .. "); check inventory/inbox")
+        stats.bought += 1
+        trade.stage = "Awaiting delivery"
+        local deadline = os.clock() + OPTIONS.PetReplicationTimeout
+        local received
+        repeat
+            if not marketWait(0.3) then return end
+            trade.id, received = delivery()
+        until trade.id or os.clock() >= deadline
+        assert(trade.id, "Delivery unresolved; check inventory")
+        -- A manual listing may have taken the last slot during purchase.
+        while not M.Stopped do
+            if not marketWait(2.1) then return end
+            if M.MarketNeedsProximity and not nearMarket() then continue end
+            mine = refresh()
+            if not mine or stats.active >= cap then
+                M.Status = "Holding purchased item until a listing slot is verified"
+                if not marketWait(10) then return end
+                continue
+            end
+            local function canList()
+                local id, tool = delivery()
+                assert(id == trade.id and tool == received, "Purchased item changed; check inventory")
+                return not M.Stopped and not M.Paused and resaleFunds(currentBalance(), trade.fee, false)
+            end
+            if not canList() then
+                M.Status = "Holding purchase until the listing fee and reserve are covered"
+                if not marketWait(10) then return end
+                continue
+            end
+            trade.stage = "Listing"
+            M.Status = "Listing " .. trade.species .. " for " .. trade.ask .. " PCoins"
+            stats.requests += 1
+            local handle = trade.kind == "Fruit" and received or trade.id
+            local sale = checkedMarketRequest(remote, canList, "sell", handle, trade.kind, "Points", trade.ask)
+            if sale and sale.localHold then continue end
+            stats.lastListCode = sale and sale.code
+            if sale and sale.ok == false then
+                if sale.code == "Far" and not M.MarketNeedsProximity then
+                    M.MarketNeedsProximity = true
+                    continue
+                elseif sale.code == "Full" then
+                    if not marketWait(10) then return end
+                    continue
+                end
+            end
+            assert(sale and sale.code == "Listed", "Listing unresolved (" .. tostring(stats.lastListCode)
+                .. "); check My Listings before restarting")
+            stats.listed += 1
+            stats.lastListed = trade
+            trade.stage = "Listed"
+            ledger.pending = nil
+            reports.listed(trade, sale, mine)
+            mine = nil
+            -- Recheck the server's active count before considering another order.
+            marketWait(3)
+            return
+        end
+    end
+    while marketWait(0.2) do
+        if player:GetAttribute("InventoryReady") ~= true or not player.Character then
+            M.Status = "Waiting for inventory"
+            continue
+        end
+        if M.MarketNeedsProximity and not nearMarket() then continue end
+        if not mine or os.clock() >= nextMine then mine = refresh() end
+        if not mine or stats.active >= cap or currentBalance() < 11 + OPTIONS.ResaleReserve then
+            M.Status = not mine and "Waiting for confirmed market inventory"
+                or stats.active >= cap and "Listings full; watching for a free slot"
+                or "Waiting for PCoins"
+            if not marketWait(12) then break end
+            continue
+        end
+        cursor = cursor % #rotation + 1
+        local tier = rotation[cursor]
+        local kind = kinds[tier] or "Egg"
+        if kind == "Fruit" and not OPTIONS.MarketFruit or kind == "Egg" and not OPTIONS.MarketEggs then
+            continue
+        end
+        M.Status = "Checking " .. tier .. " resale prices"
+        local answer = requestMarket("groups", kind, "Points", tier, true)
+        if answer and answer.ok and type(answer.groups) == "table" then
+            local now = os.clock()
+            local trade = chooseResale(answer.groups, kind, tier, history, now, currentBalance(),
+                settings, config, keys)
+            if trade then executeTrade(trade) end
+            if cursor == #rotation then
+                for id, series in pairs(history) do
+                    if now - series[#series].at > 300 then history[id] = nil end
+                end
+            end
+        end
+        if not marketWait(math.max(2.1, settings.ReadEvery + 0.1)) then break end
+    end
+end
+-- END RESALE
 
 local function runMarket(maxSeconds)
     M.Phase = "Market"
@@ -1144,7 +1604,6 @@ local function runMarket(maxSeconds)
                     recordDiagnostic("Market " .. kind .. " buy", "confirmed",
                         string.format("%s: %s (%s), %g PCoins", code, tier, candidate.mutation, candidate.price))
                     M.MarketStats.stock[kind] += 1
-                    notifyConfirmedPurchase(candidate, code, kind)
                     if code == "Inbox" then error(kind .. " purchase is in inbox; review before buying again") end
                     local untilAt = os.clock() + OPTIONS.PetReplicationTimeout
                     while os.clock() < untilAt do
@@ -1379,7 +1838,6 @@ local function runMarket(maxSeconds)
                     M.MarketStats.bought += 1
                     log("Server confirmed " .. code .. ": " .. candidate.species
                         .. " for " .. candidate.price .. " PCoins")
-                    notifyConfirmedPurchase(candidate, code)
                     if code == "Inbox" then
                         ledger.pending = {inbox = true, key = candidate.key}
                         error("Purchased pet went to inbox; no more purchases until it is reviewed")
@@ -2399,7 +2857,9 @@ function M.Run(jobContext)
                     M.TutorialComplete = true
                     recordDiagnostic("Tutorial", "confirmed", "Tutorial completed")
                     log("Tutorial completion confirmed")
-                    if OPTIONS.MarketEnabled then
+                    if OPTIONS.MarketEnabled and OPTIONS.ResaleMode then
+                        runResale()
+                    elseif OPTIONS.MarketEnabled then
                         M.MarketComplete = runMarket(
                             OPTIONS.ContinueAfterMarket and OPTIONS.MarketPassSeconds or nil)
                         if not M.Stopped and OPTIONS.ContinueAfterMarket then
