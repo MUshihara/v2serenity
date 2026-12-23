@@ -1,4 +1,4 @@
--- ChopTree tutorial -> market -> alternating training/fruit.
+-- ChopTree tutorial -> market -> training with mutation-triggered fruit trips.
 -- Custom automation, not affiliated with the game.
 -- F8 pause/resume, F9 stop. No paid purchases, trading, or tutorial-state edits.
 -- Uses configurable movement, owned tools, existing prompts, and the verified
@@ -18,22 +18,20 @@ local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local CS = game:GetService("CollectionService")
 local UIS = game:GetService("UserInputService")
-local PF = game:GetService("PathfindingService")
 local RunService = game:GetService("RunService")
-local TweenService = game:GetService("TweenService")
 local HttpService = game:GetService("HttpService")
 local OPTIONS = {
     AutoStart = true,
     ConsoleLogs = false,
     KeepHistory = false,
-    Diagnostics = true, -- keep a plain-text log for each run
+    Diagnostics = false, -- production: no automatic text log or event history
     DiagnosticsFlushSeconds = 60,
-    Disable3DRendering = true,
-    FPSCap = 20, -- only lowers an existing cap; preserves lower caps such as 10
+    Disable3DRendering = true, -- keep the game visible; the FPS cap still applies
+    FPSCap = 10, -- only lowers an existing cap; preserves lower caps such as 10
     KeepPerformanceSettingsOnStop = true,
     PetSnapshotCacheSeconds = 0.5,
-    Movement = "HeartbeatTween", -- "HeartbeatTween" or "Walk"
-    TweenSpeed = 25, -- peak studs/second, including Sine easing's faster midpoint
+    Movement = "HeartbeatTween",
+    TweenSpeed = 50, -- constant studs/second
     MaxMovementCorrection = 12, -- stop instead of fighting large server corrections
     ArrivalSettle = 0.2,
     SafeZoneMargin = 8,
@@ -53,7 +51,7 @@ local OPTIONS = {
     MarketMinCallGap = 0.25, -- rate-limit all reads and buys together
     MarketPassSeconds = 60, -- farm while listings are unavailable; retry later
     ContinueAfterMarket = true,
-    PhaseSeconds = 600,
+    MarketRepeatSeconds = 600, -- independent of mutation-triggered farming
     AutoCashUpgrades = true,
     AutoFreeTrainPops = true, -- claim only server-announced popups without a paid key
     AutoEggs = true,
@@ -105,8 +103,8 @@ shared.ChopTreeAutoTutorial = M
 M.Options = OPTIONS
 local connections = {}
 local activeTool
-local pathState
 local tweenState
+local detourTarget, detourOrigins = nil, {}
 local carryRoute
 local settleUntil = 0
 local startedAt
@@ -279,7 +277,8 @@ function M.GetDiagnostics()
         error = M.LastError and diagnosticText(M.LastError, 600),
         uptimeSeconds = startedAt and math.floor((M.FinishedAt or os.clock()) - startedAt) or 0,
         configuration = {marketTarget = OPTIONS.PetTarget, minBuyIncome = OPTIONS.MinPetIncome,
-            sellBelow = OPTIONS.SellBelowIncome, tweenSpeed = OPTIONS.TweenSpeed, phaseSeconds = OPTIONS.PhaseSeconds},
+            sellBelow = OPTIONS.SellBelowIncome, tweenSpeed = OPTIONS.TweenSpeed,
+            marketRepeatSeconds = OPTIONS.MarketRepeatSeconds},
         inventory = {equipped = ok and pets.equipped or M.EquippedPets,
             owned = ok and pets.owned or M.OwnedPets, capacity = player:GetAttribute("PenLimit")},
         force = player:GetAttribute("Force"), trainingLevel = player:GetAttribute("TrainingLevel"),
@@ -318,6 +317,7 @@ function M.ExportDiagnostics()
     end
     for _, entry in ipairs(report.recent) do table.insert(lines, diagnosticLine(entry)) end
     local text = table.concat(lines, "\n") .. "\n"
+    if not OPTIONS.Diagnostics then return text end
     local snapshotName = diagnosticName:gsub("%.txt$", "-snapshot.txt")
     if type(writefile) == "function" and pcall(writefile, snapshotName, text) then return snapshotName end
     return text
@@ -383,7 +383,6 @@ local function release()
     activeTool = nil
     local _, h, r = character()
     if h and r then h:MoveTo(r.Position) end
-    pathState = nil
 end
 
 -- Connect Heartbeat only during movement, never while scanning or idle.
@@ -415,9 +414,7 @@ local function movementHeartbeat(dt)
         local stepSeconds = math.min(dt, 0.1)
         s.elapsed += stepSeconds
         local alpha = math.clamp(s.elapsed / s.duration, 0, 1)
-        local eased = TweenService:GetValue(alpha, Enum.EasingStyle.Sine,
-            Enum.EasingDirection.InOut)
-        local desired = s.start:Lerp(s.goal, eased)
+        local desired = s.start:Lerp(s.goal, alpha)
         local displacement = desired.Position - s.root.Position
         local maxStep = OPTIONS.TweenSpeed * stepSeconds
         if displacement.Magnitude > maxStep and maxStep > 0 then
@@ -544,8 +541,7 @@ end
 
 local function flat(v) return v * Vector3.new(1, 0, 1) end
 
--- Heartbeat movement verifies arrival before permitting interactions.
--- Walk mode preserves the original pathfinding behavior.
+-- Each leg uses Heartbeat. Short lateral detours avoid solid obstacles.
 local function approach(target, radius, forestTravel)
     if typeof(target) ~= "Vector3" then return false end
     if M.Stopped or M.Paused then return false end
@@ -555,97 +551,93 @@ local function approach(target, radius, forestTravel)
     if flat(r.Position - target).Magnitude <= radius then
         cancelTween()
         h:MoveTo(r.Position)
-        pathState = nil
         return true
     end
-    if OPTIONS.Movement == "HeartbeatTween" then
-        pathState = nil
-        if tweenState and tweenState.character == c
-            and (tweenState.target - target).Magnitude <= 3
-        then
-            return false
+    if tweenState and tweenState.character == c
+        and (tweenState.target - target).Magnitude <= 3
+    then
+        return false
+    end
+    cancelTween()
+    local origin = r.Position
+    if not detourTarget or (target - detourTarget).Magnitude > 3 then
+        detourTarget, detourOrigins = target, {}
+    end
+    local forward = flat(target - origin).Unit
+    local targetLanding = target - forward * math.max(0, radius - 1)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {c}
+    params.RespectCanCollide = true
+    local clearance = math.max(3.2, h.HipHeight + r.Size.Y / 2 + 0.2)
+    local function clearLanding(point)
+        local hit = workspace:Raycast(point + Vector3.new(0, 2, 0), Vector3.new(0, -24, 0), params)
+        if not hit then return nil end
+        local landing = Vector3.new(point.X, hit.Position.Y + clearance, point.Z)
+        local offset = landing - origin
+        if offset.Magnitude < 0.1 then return nil end
+        if workspace:Spherecast(origin, 0.8, offset, params) then return nil end
+        return landing
+    end
+    local landing = clearLanding(targetLanding)
+    if not landing then
+        local sideways = Vector3.new(-forward.Z, 0, forward.X)
+        landing = clearLanding(targetLanding + sideways * radius * 0.5)
+            or clearLanding(targetLanding - sideways * radius * 0.5)
+        local remaining = flat(target - origin).Magnitude
+        for _, length in ipairs({40, 20, 10, 4}) do
+            if landing then break end
+            if length >= remaining then continue end
+            local waypoint = origin + forward * length
+            landing = clearLanding(waypoint)
+                or clearLanding(waypoint + sideways * 6)
+                or clearLanding(waypoint - sideways * 6)
+            if landing then break end
         end
-        cancelTween()
-        local delta = flat(r.Position - target)
-        local side = delta.Magnitude > 0.1 and delta.Unit or Vector3.new(0, 0, 1)
-        -- Stand within interaction range, rather than inside a sign or egg.
-        local landing = target + side * math.max(0, radius - 1)
-        local params = RaycastParams.new()
-        params.FilterType = Enum.RaycastFilterType.Exclude
-        params.FilterDescendantsInstances = {c}
-        params.RespectCanCollide = true
-        local hit = workspace:Raycast(landing + Vector3.new(0, 2, 0),
-            Vector3.new(0, -24, 0), params)
-        if not hit then
-            -- When the distant destination is streamed out, travel in
-            -- short, ground-checked Heartbeat segments until it streams in.
-            local travel = flat(landing - r.Position)
-            if travel.Magnitude > 40 then
-                for _, length in ipairs({40, 20, 10}) do
-                    local waypoint = r.Position + travel.Unit * length
-                    hit = workspace:Raycast(waypoint + Vector3.new(0, 2, 0),
-                        Vector3.new(0, -24, 0), params)
-                    if hit then landing = waypoint break end
+        if not landing then
+            local score
+            for _, direction in ipairs({sideways, -sideways, -forward,
+                (sideways - forward).Unit, (-sideways - forward).Unit}) do
+                for _, length in ipairs({8, 4, 2}) do
+                    local candidate = clearLanding(origin + direction * length)
+                    if not candidate then continue end
+                    local repeated = false
+                    for _, visited in ipairs(detourOrigins) do
+                        if flat(candidate - visited).Magnitude < 1.5 then
+                            repeated = true
+                            break
+                        end
+                    end
+                    local penalty = flat(candidate - target).Magnitude
+                    if not repeated and (not score or penalty < score) then
+                        landing, score = candidate, penalty
+                    end
                 end
             end
         end
-        if not hit then
-            error(string.format("No destination surface for %s; from %s toward %s",
-                M.Status, tostring(r.Position), tostring(target)))
+        if landing then
+            table.insert(detourOrigins, origin)
+            if #detourOrigins > 8 then table.remove(detourOrigins, 1) end
         end
-        local clearance = math.max(3.2, h.HipHeight + r.Size.Y / 2 + 0.2)
-        landing = Vector3.new(landing.X, hit.Position.Y + clearance, landing.Z)
-        local heading = flat(landing - r.Position)
-        if heading.Magnitude < 0.01 then heading = Vector3.new(0, 0, -1) end
-        h:MoveTo(r.Position)
-        tweenState = {
-            character = c, humanoid = h, root = r, autoRotate = h.AutoRotate,
-            target = target, start = r.CFrame,
-            goal = CFrame.lookAt(landing, landing + heading.Unit),
-            forestTravel = forestTravel,
-            elapsed = 0,
-            -- Sine InOut peaks at pi/2 times its average velocity.
-            -- Lengthen the tween so its midpoint does not exceed TweenSpeed.
-            duration = math.max(0.25,
-                (landing - r.Position).Magnitude * (math.pi / 2) / OPTIONS.TweenSpeed),
-        }
-        h.AutoRotate = false
-        movementConnection = RunService.Heartbeat:Connect(movementHeartbeat)
-        return false
+    else
+        table.clear(detourOrigins)
     end
-    if not pathState or pathState.character ~= c
-        or (pathState.target - target).Magnitude > 3
-        or os.clock() - pathState.created > 7
-    then
-        local path = PF:CreatePath({
-            AgentRadius = 2, AgentHeight = 5, AgentCanJump = true,
-            WaypointSpacing = 5,
-        })
-        local ok = pcall(function() path:ComputeAsync(r.Position, target) end)
-        local points = ok and path.Status == Enum.PathStatus.Success
-            and path:GetWaypoints() or {}
-        pathState = {
-            character = c, target = target, points = points, index = 2,
-            created = os.clock(), last = r.Position, movedAt = os.clock(),
-        }
+    if not landing then
+        error(string.format("No clear tween leg for %s; from %s toward %s",
+            M.Status, tostring(origin), tostring(target)))
     end
-    if M.Stopped or M.Paused then return false end
-    local s = pathState
-    if flat(r.Position - s.last).Magnitude > 1 then
-        s.last = r.Position
-        s.movedAt = os.clock()
-    elseif os.clock() - s.movedAt > 1.8 then
-        h.Jump = true
-        pathState = nil
-        return false
-    end
-    local point = s.points[s.index]
-    while point and (r.Position - point.Position).Magnitude < 4 do
-        s.index += 1
-        point = s.points[s.index]
-    end
-    if point and point.Action == Enum.PathWaypointAction.Jump then h.Jump = true end
-    h:MoveTo(point and point.Position or target)
+    local heading = flat(landing - origin).Unit
+    h:MoveTo(origin)
+    tweenState = {
+        character = c, humanoid = h, root = r, autoRotate = h.AutoRotate,
+        target = target, start = r.CFrame,
+        goal = CFrame.lookAt(landing, landing + heading),
+        forestTravel = forestTravel,
+        elapsed = 0,
+        duration = (landing - origin).Magnitude / OPTIONS.TweenSpeed,
+    }
+    h.AutoRotate = false
+    movementConnection = RunService.Heartbeat:Connect(movementHeartbeat)
     return false
 end
 
@@ -765,7 +757,15 @@ local function claimCarriedFruit(root)
         return "In safe zone; waiting for fruit inventory confirmation"
     end
     carryRoute.arrivedAt = nil
-    approach(carryRoute.target, 2)
+    if Guide.curtainClosed() then
+        release()
+        if player:GetAttribute("CarriedFruit") == nil then
+            recordDiagnostic("Fruit claim", "unconfirmed", "Carry ended after forest closure", 30)
+            carryRoute = nil
+        end
+        return "Waiting for forest to reopen before returning fruit"
+    end
+    approach(carryRoute.target, 2, true)
     return "Tweening carried fruit out of the grove into the safe zone"
 end
 
@@ -916,25 +916,6 @@ local function petCounts(forceRefresh)
     return counts
 end
 M.PetCounts = petCounts -- read-only diagnostic
-
-local function marketStock(gameConfig)
-    local egg, fruit = false, false
-    for _, container in ipairs({player:FindFirstChildOfClass("Backpack") or player,
-        player.Character or player}) do
-        for _, tool in ipairs(container:GetChildren()) do
-            if not tool:IsA("Tool") then continue end
-            local tier = tool:GetAttribute("EggTier")
-            local minimum = MARKET_EGG_MUTATIONS[tier]
-            if minimum ~= nil and (minimum == 0
-                or #gameConfig.mutationParts(tool:GetAttribute("EggMutation") or "Normal") >= minimum)
-            then egg = true end
-            if tool:GetAttribute("Fruit") == MARKET_FRUIT
-                and #gameConfig.mutationParts(tool:GetAttribute("Mutation") or "Normal") >= 1
-            then fruit = true end
-        end
-    end
-    return egg, fruit
-end
 
 local function marketCheckpoint()
     checkDiagnostics()
@@ -1099,10 +1080,21 @@ local function runMarket(maxSeconds)
         error("Equip Best was sent but the equipped-pet count was not confirmed")
     end
     local retryAfter = {}
+    local function countMatchingStock(kind, tier, key)
+        local count = 0
+        local tierAttribute = kind == "Egg" and "EggTier" or "Fruit"
+        for _, container in ipairs({player:FindFirstChildOfClass("Backpack") or player,
+            player.Character or player}) do
+            for _, tool in ipairs(container:GetChildren()) do
+                if tool:IsA("Tool") and tool:GetAttribute(tierAttribute) == tier
+                    and keyParser.ofTool(kind, tool) == key
+                then count += 1 end
+            end
+        end
+        return count
+    end
     local function buyStock(kind, tiers, minimumPrice, maximumPrice)
         local isEgg = kind == "Egg"
-        local egg, fruit = marketStock(gameConfig)
-        if (isEgg and egg) or (not isEgg and fruit) then return "done" end
         local balance = tonumber(player:GetAttribute("TimePoints")) or 0
         if balance < minimumPrice then return "done" end
         for _, tier in ipairs(tiers) do
@@ -1122,6 +1114,7 @@ local function runMarket(maxSeconds)
                 local quantity = (tonumber(group.Count) or 0) - (tonumber(group.Mine) or 0)
                 if group.Tier ~= tier or type(key) ~= "string" or quantity <= 0 or not price
                     or not (price >= minimumPrice and price <= maximumPrice and price <= balance)
+                    or (retryAfter[kind .. "|" .. tier .. "|" .. key] or 0) > os.clock()
                 then continue end
                 local ok, parsed = pcall(keyParser.parse, kind, key)
                 if not ok or type(parsed) ~= "table" or type(parsed.Mutation) ~= "string" then continue end
@@ -1139,9 +1132,8 @@ local function runMarket(maxSeconds)
             for index, candidate in ipairs(eligible) do
                 if index > maxAttempts or (maxSeconds and os.clock() - passStarted >= maxSeconds) then break end
                 if not marketWait(0) then return "stop" end
-                egg, fruit = marketStock(gameConfig)
-                if (isEgg and egg) or (not isEgg and fruit) then return "done" end
                 if (tonumber(player:GetAttribute("TimePoints")) or 0) < candidate.price then continue end
+                local before = countMatchingStock(kind, tier, candidate.key)
                 M.Status = "Buying " .. tier .. " for " .. candidate.price .. " PCoins"
                 ledger.pending = {kind = kind, key = candidate.key, price = candidate.price}
                 local reply = marketRequest(remote, "buyCheapest", kind, "Points", tier,
@@ -1156,8 +1148,7 @@ local function runMarket(maxSeconds)
                     if code == "Inbox" then error(kind .. " purchase is in inbox; review before buying again") end
                     local untilAt = os.clock() + OPTIONS.PetReplicationTimeout
                     while os.clock() < untilAt do
-                        egg, fruit = marketStock(gameConfig)
-                        if (isEgg and egg) or (not isEgg and fruit) then
+                        if countMatchingStock(kind, tier, candidate.key) > before then
                             ledger.pending = nil
                             return "done"
                         end
@@ -1171,6 +1162,8 @@ local function runMarket(maxSeconds)
                     return "travel"
                 elseif code == "Gone" or code == "PriceUp" or code == "Refunded" or code == "Later" then
                     ledger.pending = nil
+                    retryAfter[kind .. "|" .. tier .. "|" .. candidate.key] =
+                        os.clock() + (code == "Refunded" and 30 or 6.5)
                     recordDiagnostic("Market " .. kind .. " buy", "rejected", tier .. ": " .. code, 30)
                     if code == "Later" then return "done" end
                 else
@@ -1252,13 +1245,14 @@ local function runMarket(maxSeconds)
     log(string.format("Market enabled: all rarities >=%gT/s; availability-first; 10-20 PCoins; target %d",
         OPTIONS.MinPetIncome / 1e12, target))
     log("Rarity scan order: " .. table.concat(tierOrder, ", "))
-    local stockChecked = {}
+    local nextStockScan = {Egg = 0, Fruit = 0}
     while marketCheckpoint() do
         if maxSeconds and os.clock() - passStarted >= maxSeconds then
             release()
-            M.Status = "Market target not reached this pass; resuming farming"
-            recordDiagnostic("Market", "waiting", M.Status)
-            return false
+            local targetReached = snapshot().equipped >= target
+            M.Status = "Market pass finished; resuming farming"
+            recordDiagnostic("Market", targetReached and "confirmed" or "waiting", M.Status)
+            return targetReached
         end
         if not marketWait(0.01) then return false end
         local counts = snapshot()
@@ -1294,23 +1288,32 @@ local function runMarket(maxSeconds)
                 continue
             end
         end
-        if OPTIONS.MarketEggs and not stockChecked.Egg then
+        if OPTIONS.MarketEggs and os.clock() >= nextStockScan.Egg then
             local result = buyStock("Egg", MARKET_EGG_TIERS,
                 math.max(OPTIONS.MinEggPrice, tonumber(settings.MinPrice) or 10), OPTIONS.MaxEggPrice)
             if result == "stop" then return false end
             if result == "travel" then continue end
-            stockChecked.Egg = true
+            nextStockScan.Egg = maxSeconds and os.clock() + readEvery or math.huge
         end
-        if OPTIONS.MarketFruit and not stockChecked.Fruit then
+        if OPTIONS.MarketFruit and os.clock() >= nextStockScan.Fruit then
             local result = buyStock("Fruit", {MARKET_FRUIT}, OPTIONS.QuantumBerryPrice, OPTIONS.QuantumBerryPrice)
             if result == "stop" then return false end
             if result == "travel" then continue end
-            stockChecked.Fruit = true
+            nextStockScan.Fruit = maxSeconds and os.clock() + readEvery or math.huge
         end
         counts = snapshot(true)
         if counts.equipped >= target then
-            recordDiagnostic("Market", "confirmed", "Equipped target reached: " .. target)
-            return true
+            if not maxSeconds or not (OPTIONS.MarketEggs or OPTIONS.MarketFruit)
+                or (tonumber(player:GetAttribute("TimePoints")) or 0)
+                    < math.min(OPTIONS.MinEggPrice, OPTIONS.QuantumBerryPrice)
+            then
+                recordDiagnostic("Market", "confirmed", "Equipped target reached: " .. target)
+                return true
+            end
+            local nextScan = math.min(OPTIONS.MarketEggs and nextStockScan.Egg or math.huge,
+                OPTIONS.MarketFruit and nextStockScan.Fruit or math.huge)
+            if not marketWait(math.max(0.1, nextScan - os.clock())) then return false end
+            continue
         end
         if counts.owned >= target or counts.owned > counts.equipped then continue end
         if (tonumber(player:GetAttribute("TimePoints")) or 0) < minPrice then
@@ -1429,22 +1432,90 @@ end
 local function runRoutine()
     M.Phase = "Training"
     recordDiagnostic("Phase", "started", "Training")
-    local phaseStarted = os.clock()
     local lastMarketPass = os.clock()
+    local nextMutationCheckAt = 0
     local nextMaintenance = 0
     local eggWindowStarted
     local lastFedSlot = 0
     local observedStatus, statusSince
     local lastTrainingForce, lastTrainingSample
-    local chopBeforePublicFruit = false
     local activeTree
     local activeTreeHealth
     local activeTreeDeadline
+    local observedTreeDamage, observedDamageForce
+    local lastFelledPosition, lastFelledFruit, fruitDropWaitUntil
     local wheelBusy = false
     local wheelAttempt = 0
     local purchaseBusy = false
     local weakSalePending
     local unreachableTrees = setmetatable({}, {__mode = "k"})
+    local unreachableFruit = setmetatable({}, {__mode = "k"})
+    local fruitTarget, fruitDeadline
+    local gameConfig = require(RS.EggGame.Config)
+    local fruitZones = {}
+    for zone, data in ipairs(Trees.Zones) do
+        if data.Fruit then fruitZones[data.Fruit] = zone end
+    end
+    local function eligibleZone()
+        local force = tonumber(player:GetAttribute("Force")) or 0
+        local best = 0
+        for zone = 1, #Trees.Zones do
+            if force >= (Trees.recommendedForce(zone) or math.huge) then
+                best = zone
+            end
+        end
+        return best
+    end
+    local function mutated(value)
+        return type(value) == "string" and #gameConfig.mutationParts(value) > 0
+    end
+    local function mutationReturnTime(position)
+        local ok, point = pcall(safeZonePoint, position)
+        return ok and flat(position - point).Magnitude / OPTIONS.TweenSpeed or math.huge
+    end
+    local function mutationOpportunity(root)
+        if Guide.curtainClosed() or Guide.curtainClosesIn() <= 3 then return false end
+        local best = eligibleZone()
+        local left = Guide.curtainClosesIn()
+        for _, tree in ipairs(CS:GetTagged("FruitTree")) do
+            local zone = tree:GetAttribute("Zone")
+            if tree:IsA("Model") and type(zone) == "number" and zone <= best
+                and tree:GetAttribute("State") == "Standing"
+                and mutated(tree:GetAttribute("Mutation"))
+                and (tree:GetAttribute("OnlyFor") == nil
+                    or tree:GetAttribute("OnlyFor") == player.UserId)
+                and (unreachableTrees[tree] or 0) <= os.clock()
+            then
+                local position = tree:GetPivot().Position
+                local health = tonumber(tree:GetAttribute("Health")) or Trees.Zones[zone].Health
+                local damage = observedTreeDamage and observedDamageForce == tonumber(player:GetAttribute("Force"))
+                    and observedTreeDamage or math.max(1, tonumber(player:GetAttribute("Force")) or 1)
+                local time = flat(root.Position - position).Magnitude / OPTIONS.TweenSpeed
+                    + mutationReturnTime(position)
+                    + math.max(1, math.ceil(health / damage)) * math.max(0.45, Trees.HitCooldown + 0.08) + 10
+                if time < left then return true end
+            end
+        end
+        local folder = workspace:FindFirstChild("GroundFruits")
+        for _, fruit in ipairs(folder and folder:GetChildren() or {}) do
+            local zone = fruitZones[fruit:GetAttribute("Fruit")]
+            if fruit:IsA("Model") and zone and zone <= best
+                and mutated(fruit:GetAttribute("Mutation"))
+                and (fruit:GetAttribute("OnlyFor") == nil
+                    or fruit:GetAttribute("OnlyFor") == player.UserId)
+                and (unreachableFruit[fruit] or 0) <= os.clock()
+            then
+                local prompt = fruit:FindFirstChildWhichIsA("ProximityPrompt", true)
+                local position = prompt and prompt.Enabled and promptPosition(prompt)
+                if position then
+                    if flat(root.Position - position).Magnitude / OPTIONS.TweenSpeed
+                        + mutationReturnTime(position) + 8 < left
+                    then return true end
+                end
+            end
+        end
+        return false
+    end
     local trainPop = RS.EggGame.Remotes:FindFirstChild("TrainPop")
     if trainPop and trainPop:IsA("RemoteEvent") then
         local recent = {}
@@ -1978,7 +2049,10 @@ local function runRoutine()
             end
             release()
             activeTree = nil
-            M.Status = "Waiting for the forest curtain to open"
+            M.Phase = "Training"
+            nextMutationCheckAt = os.clock() + 10
+            recordDiagnostic("Phase", "resumed", "Training; forest closed")
+            M.Status = "Returning to training while forest is closed"
             return
         end
         if not Zones.isPvP(root.Position) then
@@ -1993,8 +2067,7 @@ local function runRoutine()
             end
             local entrance = ground.CFrame:PointToWorldSpace(Vector3.new(
                 -ground.Size.X / 2 + 8, ground.Size.Y / 2, 0))
-            local travelSeconds = flat(root.Position - entrance).Magnitude * (math.pi / 2)
-                / OPTIONS.TweenSpeed
+            local travelSeconds = flat(root.Position - entrance).Magnitude / OPTIONS.TweenSpeed
             if travelSeconds + 3 >= secondsLeft then
                 release()
                 M.Status = "Waiting for the next forest opening before entering"
@@ -2007,46 +2080,110 @@ local function runRoutine()
         end
         if activeTree then
             local health = activeTree:GetAttribute("Health")
+            if type(health) == "number" and type(activeTreeHealth) == "number"
+                and health > 0 and health < activeTreeHealth
+            then
+                observedTreeDamage = activeTreeHealth - health
+                observedDamageForce = tonumber(player:GetAttribute("Force"))
+                activeTreeHealth = health
+                activeTreeDeadline = os.clock() + 12
+            end
             if health == 0 or activeTree:GetAttribute("State") == "Felled" then
                 recordDiagnostic("Tree chop", "confirmed", activeTree.Name .. " felled", 20)
+                lastFelledPosition = activeTree:GetPivot().Position
+                lastFelledFruit = activeTree:GetAttribute("Fruit")
+                fruitDropWaitUntil = os.clock() + 2
             end
             if health == 0 or not activeTree.Parent or activeTree:GetAttribute("State") ~= "Standing" then
                 activeTree = nil
-            elseif type(health) == "number" and type(activeTreeHealth) == "number"
-                and health < activeTreeHealth
-            then
-                activeTreeHealth = health
-                activeTreeDeadline = os.clock() + 12
             elseif os.clock() >= activeTreeDeadline then
                 recordDiagnostic("Tree chop", "unconfirmed", activeTree.Name .. ": no health loss for 12 seconds", 20)
                 unreachableTrees[activeTree] = os.clock() + 30
                 activeTree = nil
             end
         end
-        local fruit = not activeTree and owned(workspace:FindFirstChild("GroundFruits"), "OnlyFor")
-        if not activeTree and not fruit and not chopBeforePublicFruit then
-            local folder = workspace:FindFirstChild("GroundFruits")
-            local nearest
-            for _, candidate in ipairs(folder and folder:GetChildren() or {}) do
-                local prompt = candidate:FindFirstChildWhichIsA("ProximityPrompt", true)
-                if candidate:IsA("Model") and candidate:GetAttribute("OnlyFor") == nil
-                    and prompt and prompt.Enabled
-                then
-                    local d = flat(candidate:GetPivot().Position - root.Position).Magnitude
-                    if not nearest or d < nearest then fruit, nearest = candidate, d end
-                end
-            end
-        end
-        if fruit then
-            interact(fruit:FindFirstChildWhichIsA("ProximityPrompt", true), true)
-            M.Status = "Picking up owned fruit"
+        local force = tonumber(player:GetAttribute("Force")) or 0
+        local bestZone = eligibleZone()
+        if bestZone < 1 then
+            M.Phase = "Training"
+            M.Status = "Training until a tree zone is eligible"
             return
         end
-        local force = tonumber(player:GetAttribute("Force")) or 0
-        local bestZone = 1
-        for i = 1, #Trees.Zones do
-            if force >= (Trees.recommendedForce(i) or math.huge) then
-                bestZone = i
+        M.FarmingZone = {eligible = bestZone, force = force,
+            nextForce = Trees.Zones[bestZone + 1] and Trees.recommendedForce(bestZone + 1)}
+        local clockSpeed = OPTIONS.TweenSpeed
+        local swingInterval = math.max(0.45, Trees.HitCooldown + 0.08)
+        local damage = observedTreeDamage and observedDamageForce == force
+            and observedTreeDamage or math.max(1, force)
+        local function timeToReturn(position)
+            local ok, point = pcall(safeZonePoint, position)
+            return ok and flat(position - point).Magnitude / clockSpeed or math.huge
+        end
+        if not activeTree then
+            local folder = workspace:FindFirstChild("GroundFruits")
+            local fruit, fruitPrompt, fruitPosition, priority, nearest
+            local now = os.clock()
+            if fruitTarget and now >= fruitDeadline then
+                unreachableFruit[fruitTarget] = now + 30
+                recordDiagnostic("Fruit route", "blocked", fruitTarget.Name .. ": pickup timed out", 30)
+                fruitTarget = nil
+            end
+            for _, candidate in ipairs(folder and folder:GetChildren() or {}) do
+                if not candidate:IsA("Model") or (unreachableFruit[candidate] or 0) > now then continue end
+                local owner = candidate:GetAttribute("OnlyFor")
+                if owner ~= nil and owner ~= player.UserId then continue end
+                local fruitName = candidate:GetAttribute("Fruit")
+                local zone = fruitZones[fruitName]
+                if not zone or zone > bestZone then continue end
+                local prompt = candidate:FindFirstChildWhichIsA("ProximityPrompt", true)
+                local position = prompt and prompt.Enabled and promptPosition(prompt)
+                if not position then continue end
+                local mutation = candidate:GetAttribute("Mutation")
+                local rare = mutated(mutation)
+                local freshDrop = fruitDropWaitUntil and now < fruitDropWaitUntil + 12
+                    and fruitName == lastFelledFruit
+                    and flat(position - lastFelledPosition).Magnitude <= 24
+                if not rare then continue end
+                local distance = flat(position - root.Position).Magnitude
+                if distance / clockSpeed + timeToReturn(position) + 8 >= secondsLeft then continue end
+                local rank = freshDrop and 4 or 3
+                if not fruit or rank > priority or rank == priority and distance < nearest then
+                    fruit, fruitPrompt, fruitPosition, priority, nearest = candidate, prompt, position, rank, distance
+                end
+            end
+            if fruit then
+                if fruitTarget ~= fruit then
+                    fruitTarget = fruit
+                    fruitDeadline = now + nearest / OPTIONS.TweenSpeed + 12
+                end
+                local params = RaycastParams.new()
+                params.FilterType = Enum.RaycastFilterType.Exclude
+                params.FilterDescendantsInstances = {player.Character, fruit}
+                params.RespectCanCollide = true
+                local above = Vector3.new(fruitPosition.X, math.max(root.Position.Y, fruitPosition.Y) + 8, fruitPosition.Z)
+                local hit = workspace:Raycast(above, Vector3.new(0, -48, 0), params)
+                local arrived, nearFruit = false, false
+                if hit then arrived, nearFruit = pcall(approach, hit.Position, 2, true) end
+                if not arrived then
+                    unreachableFruit[fruit] = now + 30
+                    fruitTarget = nil
+                    recordDiagnostic("Fruit route", "blocked", fruit.Name .. ": no reachable surface", 30)
+                elseif nearFruit then
+                    if (root.Position - fruitPosition).Magnitude > fruitPrompt.MaxActivationDistance then
+                        unreachableFruit[fruit] = now + 30
+                        fruitTarget = nil
+                        recordDiagnostic("Fruit route", "blocked", fruit.Name .. ": prompt out of range from ground", 30)
+                    elseif fruitPrompt.Parent and fruitPrompt.Enabled and cooldown("prompt", 1.5) then
+                        fireproximityprompt(fruitPrompt)
+                    end
+                end
+                M.Status = "Collecting mutation drop: " .. fruit.Name
+                return
+            end
+            fruitTarget = nil
+            if fruitDropWaitUntil and now < fruitDropWaitUntil then
+                M.Status = "Waiting for felled tree's fruit to drop"
+                return
             end
         end
         local selected, distance, selectedZone = activeTree, nil, activeTree and activeTree:GetAttribute("Zone")
@@ -2054,15 +2191,22 @@ local function runRoutine()
             for _, tree in ipairs(CS:GetTagged("FruitTree")) do
                 local zone = tree:GetAttribute("Zone")
                 if tree:IsA("Model") and typeof(zone) == "number"
-                    and zone <= bestZone and zone >= (selectedZone or 1)
+                    and zone <= bestZone
                     and tree:GetAttribute("State") == "Standing"
+                    and mutated(tree:GetAttribute("Mutation"))
                     and (unreachableTrees[tree] or 0) <= os.clock()
                     and (tree:GetAttribute("OnlyFor") == nil
                         or tree:GetAttribute("OnlyFor") == player.UserId)
                 then
-                    local d = flat(root.Position - tree:GetPivot().Position).Magnitude
-                    local canReachBeforeClosing = d * (math.pi / 2) / OPTIONS.TweenSpeed + 4 < secondsLeft
-                    if canReachBeforeClosing and (not selectedZone or zone > selectedZone or d < distance) then
+                    local position = tree:GetPivot().Position
+                    local d = flat(root.Position - position).Magnitude
+                    local health = tonumber(tree:GetAttribute("Health")) or Trees.Zones[zone].Health
+                    local swings = math.max(1, math.ceil(health / damage))
+                    local canReachBeforeClosing = d / clockSpeed + swings * swingInterval
+                        + timeToReturn(position) + 10 < secondsLeft
+                    local preferred = not selectedZone
+                        or zone > selectedZone or zone == selectedZone and d < distance
+                    if canReachBeforeClosing and preferred then
                         selected, distance, selectedZone = tree, d, zone
                     end
                 end
@@ -2070,11 +2214,14 @@ local function runRoutine()
         end
         if not selected then
             release()
-            chopBeforePublicFruit = false
-            M.Status = "Waiting for a standing tree in zone " .. bestZone
+            M.Phase = "Training"
+            nextMutationCheckAt = os.clock() + 10
+            recordDiagnostic("Phase", "resumed", "Training; no reachable mutation")
+            M.Status = "No reachable mutation; returning to training"
             return
         end
         local center = selected:GetPivot().Position
+        M.FarmingZone.selected = selectedZone
         local delta = flat(root.Position - center)
         local direction = delta.Magnitude > 0.1 and delta.Unit or Vector3.new(-1, 0, 0)
         local trunkRadius = tonumber(selected:GetAttribute("TrunkRadius")) or 0
@@ -2098,7 +2245,6 @@ local function runRoutine()
                     activeTreeDeadline = os.clock() + 12
                 end
                 M.LastTreeSwing = {tree = selected, health = health}
-                chopBeforePublicFruit = false
                 M.Status = "Chopping " .. Trees.Zones[selectedZone].Name
                 return
             end
@@ -2110,7 +2256,6 @@ local function runRoutine()
         if STATE and not STATE.alive() then M.Stop("Reloaded") break end
         checkDiagnostics()
         if M.Paused then
-            phaseStarted += 0.2
             M.Status = "Paused"
         else
             local plot = Zones.plotOf(player)
@@ -2121,7 +2266,16 @@ local function runRoutine()
                     maintenance(plot)
                     if player:GetAttribute("CarriedFruit") ~= nil or carryRoute then
                         M.Status = claimCarriedFruit(root)
-                        if not carryRoute and not M.Stopped then chopBeforePublicFruit = true end
+                        if not carryRoute and not M.Stopped and M.Phase == "Fruit" then
+                            M.Phase = "Training"
+                            nextMutationCheckAt = os.clock() + 20
+                            eggWindowStarted = nil
+                            activeTree = nil
+                            fruitTarget = nil
+                            fruitDeadline = nil
+                            fruitDropWaitUntil = nil
+                            recordDiagnostic("Phase", "resumed", "Training after mutation fruit claim")
+                        end
                     elseif shopMaintenance(plot, root) then
                         -- Finish shop travel and the garden hold before moving again.
                     elseif petCare(root) then
@@ -2129,12 +2283,21 @@ local function runRoutine()
                     elseif freeWheel() then
                         -- The wheel server returned Far away from its world model.
                     elseif M.Phase == "Training" then
-                        eggWindowStarted = eggWindowStarted or os.clock()
-                        if not eggs(plot, frame, root,
-                            os.clock() - eggWindowStarted < OPTIONS.EggMaintenanceSeconds)
-                        then
-                            approach(Guide.trainingSpot(plot, frame), 1.5)
-                            M.Status = "Training"
+                        if os.clock() >= nextMutationCheckAt and mutationOpportunity(root) then
+                            M.Phase = "Fruit"
+                            fruitTarget = nil
+                            fruitDeadline = nil
+                            release()
+                            recordDiagnostic("Phase", "started", "Fruit; eligible mutation detected")
+                            M.Status = "Eligible mutation detected; heading to forest"
+                        else
+                            eggWindowStarted = eggWindowStarted or os.clock()
+                            if not eggs(plot, frame, root,
+                                os.clock() - eggWindowStarted < OPTIONS.EggMaintenanceSeconds)
+                            then
+                                approach(Guide.trainingSpot(plot, frame), 1.5)
+                                M.Status = "Training; watching for mutations"
+                            end
                         end
                     else
                         farm(root)
@@ -2151,7 +2314,7 @@ local function runRoutine()
                     observedStatus, statusSince = M.Status, now
                 elseif now - statusSince >= 90 then
                     statusSince = now
-                    if M.Status ~= "Training" or player:GetAttribute("Training") ~= true then
+                    if not M.Status:find("^Training") or player:GetAttribute("Training") ~= true then
                         recordDiagnostic("Runner activity", "waiting", "Over 90s: " .. M.Status)
                     end
                 end
@@ -2171,29 +2334,19 @@ local function runRoutine()
                     lastTrainingForce, lastTrainingSample = nil, nil
                 end
             end
-            if os.clock() - phaseStarted >= OPTIONS.PhaseSeconds
+            if M.Phase == "Training"
+                and os.clock() - lastMarketPass >= OPTIONS.MarketRepeatSeconds
                 and player:GetAttribute("CarriedFruit") == nil and not carryRoute
+                and OPTIONS.MarketEnabled
+                and (OPTIONS.MarketEggs or OPTIONS.MarketFruit
+                    or petCounts(true).owned < math.min(OPTIONS.PetTarget,
+                        tonumber(player:GetAttribute("PenLimit")) or 0))
             then
-                M.Phase = M.Phase == "Training" and "Fruit" or "Training"
-                recordDiagnostic("Phase", "started", M.Phase)
-                phaseStarted = os.clock()
-                eggWindowStarted = nil
-                activeTree = nil
-                release()
-                local egg, fruit = marketStock(require(RS.EggGame.Config))
-                if OPTIONS.MarketEnabled and os.clock() - lastMarketPass >= OPTIONS.PhaseSeconds
-                    and (OPTIONS.MarketEggs and not egg or OPTIONS.MarketFruit and not fruit
-                        or petCounts(true).owned < math.min(OPTIONS.PetTarget,
-                            tonumber(player:GetAttribute("PenLimit")) or 0))
-                then
-                    local nextPhase = M.Phase
-                    lastMarketPass = os.clock()
-                    M.MarketComplete = runMarket(OPTIONS.MarketPassSeconds)
-                    if not M.Stopped then
-                        M.Phase = nextPhase
-                        recordDiagnostic("Phase", "resumed", M.Phase)
-                        phaseStarted = os.clock()
-                    end
+                lastMarketPass = os.clock()
+                M.MarketComplete = runMarket(OPTIONS.MarketPassSeconds)
+                if not M.Stopped then
+                    M.Phase = "Training"
+                    recordDiagnostic("Phase", "resumed", "Training after market")
                 end
             end
         end
@@ -2269,7 +2422,6 @@ function M.Run(jobContext)
                 log("Step: " .. tostring(lastStep) .. " -> " .. tostring(step))
                 lastStep = step
                 stepStarted = os.clock()
-                pathState = nil
                 cancelTween()
                 errors = 0
             end
